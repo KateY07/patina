@@ -17,8 +17,13 @@ public sealed record WriteResult(long Id, bool Duplicate, string ItemCode);
 
 public sealed record ItemInfo(string ItemCode, string CreatedAt, string CreatedBy);
 
+/// <summary>
+/// 一条修改记录。Prev 只在全部事件中提供：这条记录所改的单值属性在它之前的值，
+/// 形如 { key: { a: 属性定义, v: 值 } }（商品页由前端自己推导，契约 7.1）。
+/// </summary>
 public sealed record ChangeDto(
-    long Id, string ItemCode, bool IsCreate, JsonObject Changes, JsonObject Defs, string? Note, string UserName, string RecordedAt);
+    long Id, string ItemCode, bool IsCreate, JsonObject Changes, JsonObject Defs, string? Note, string UserName, string RecordedAt,
+    JsonObject? Prev = null);
 
 public sealed record ItemRow(
     string ItemCode, string CreatedAt, string? Name, List<int> Tags, string LastAt, string LastUser, int ChangeCount);
@@ -332,6 +337,38 @@ public sealed partial class ItemStore(Db db)
             ORDER BY c.recorded_at DESC, c.id DESC LIMIT @limit
             """,
             ("@t", t), ("@s", src), ("@id", id), ("@limit", limit));
+
+    /// <summary>
+    /// 为全部事件中的修改记录附上旧值：取这些记录所属商品的全部修改记录按顺序推导，
+    /// 记下每条记录所改的单值属性在它之前的值和当时的定义。标签、附件记录的是增减，本身就看得出变化，不需要旧值。
+    /// </summary>
+    internal static async Task<List<ChangeDto>> WithPrevAsync(MySqlConnection conn, List<ChangeDto> page)
+    {
+        var codes = page.Select(c => c.ItemCode).Distinct().ToList();
+        if (codes.Count == 0) return page;
+        var all = await QueryChangesAsync(conn,
+            $"{ChangeColumns} WHERE c.item_code IN ({string.Join(", ", codes.Select((_, i) => $"@c{i}"))}) ORDER BY c.id",
+            codes.Select((c, i) => ($"@c{i}", (object?)c)).ToArray());
+        var wanted = page.Select(c => c.Id).ToHashSet();
+        var prevs = new Dictionary<long, JsonObject>();
+        var cur = new Dictionary<string, Dictionary<string, (JsonNode? Def, JsonNode Value)>>();
+        foreach (var c in all)
+        {
+            if (!cur.TryGetValue(c.ItemCode, out var state)) cur[c.ItemCode] = state = [];
+            var prev = new JsonObject();
+            foreach (var (key, value) in c.Changes)
+            {
+                var type = c.Defs[key]?["type"]?.GetValue<string>();
+                if (type is "tags" or "files") continue;
+                if (state.TryGetValue(key, out var old))
+                    prev[key] = new JsonObject { ["a"] = old.Def?.DeepClone(), ["v"] = old.Value.DeepClone() };
+                if (value is null) state.Remove(key);
+                else state[key] = (c.Defs[key], value);
+            }
+            if (wanted.Contains(c.Id) && prev.Count > 0) prevs[c.Id] = prev;
+        }
+        return page.Select(c => prevs.TryGetValue(c.Id, out var p) ? c with { Prev = p } : c).ToList();
+    }
 
     /// <summary>商品的当前名称。itemCode 为空时取全部商品。</summary>
     internal static async Task<Dictionary<string, string?>> NamesAsync(MySqlConnection conn, string? itemCode) =>

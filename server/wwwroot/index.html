@@ -10,6 +10,8 @@
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="default">
   <meta name="apple-mobile-web-app-title" content="Patina">
+  <!-- 前端版本，由服务端填入（FrontendVersion）；与响应头 X-Patina-Version 不同时自动加载新版本 -->
+  <meta name="patina-version" content="__PATINA_VERSION__">
   <link rel="apple-touch-icon" href="icon-180.png">
   <link rel="icon" href="icon.svg" type="image/svg+xml">
   <link rel="icon" href="favicon.png" type="image/png">
@@ -43,6 +45,7 @@
   <dialog id="tag-dialog"></dialog>
   <dialog id="dlg"></dialog>
   <div id="toast" hidden></div>
+  <div id="net" hidden role="status" aria-live="polite"></div>
   <script src="app.js"></script>
 </body>
 </html>

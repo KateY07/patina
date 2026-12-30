@@ -83,26 +83,146 @@ class ApiError extends Error {
   }
 }
 
+// ── 网络：超时、重试、慢网和离线提示、先显示上次的内容、版本检查 ──
+// 前端版本由服务端写进 index.html；每个响应头带 X-Patina-Version，不同就说明服务端已更新（见 FrontendVersion.cs）
+const APP_VERSION = document.querySelector('meta[name="patina-version"]')?.content ?? '';
+const net = { pending: 0, slow: false, slowTimer: 0, stale: false, cached: false, offline: !navigator.onLine, update: '' };
+const fresh = new Map(); // 刚从网络拿到的数据：地址 → { data, at }，用于"先显示上次的内容"之后的重新渲染
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function netShow() {
+  const el = $('#net');
+  if (!el) return;
+  if (net.update) {
+    el.innerHTML = '有新版本 <button type="button" class="link" id="net-reload">刷新</button>';
+    $('#net-reload').onclick = () => location.reload();
+  } else {
+    el.textContent = net.offline || net.cached ? '已离线 · 显示的是上次的内容'
+      : net.stale ? '网络较慢 · 先显示上次的内容，正在更新'
+        : net.slow ? '网络较慢，正在加载…' : '';
+  }
+  el.hidden = !el.textContent;
+}
+addEventListener('online', () => { net.offline = false; netShow(); if (state.me && !isEditing()) route(); });
+addEventListener('offline', () => { net.offline = true; netShow(); });
+
+// 正在填写表单或打开了对话框：这时不自动刷新页面，以免丢掉没保存的内容
+function isEditing() {
+  return itemView.editing || $$('dialog').some((d) => d.open)
+    || /^#\/(new|work-orders\/new|attributes)/.test(location.hash || '#/');
+}
+
+// 服务端已更新：没在编辑就直接加载新版本；在编辑时先提示（同一版本只自动加载一次，避免反复刷新）
+function checkVersion(res) {
+  const v = res.headers.get('X-Patina-Version');
+  if (!v || !APP_VERSION || APP_VERSION.startsWith('__') || v === APP_VERSION || net.update === v) return;
+  if (!isEditing() && sessionStorage.getItem('patina-reloaded') !== v) {
+    sessionStorage.setItem('patina-reloaded', v);
+    location.reload();
+    return;
+  }
+  net.update = v;
+  netShow();
+}
+
+function track(delta) {
+  net.pending += delta;
+  clearTimeout(net.slowTimer);
+  if (net.pending > 0 && !net.slow) net.slowTimer = setTimeout(() => { net.slow = true; netShow(); }, 1500);
+  if (net.pending === 0 && net.slow) { net.slow = false; netShow(); }
+}
+
+async function fetchWithTimeout(url, init, ms) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), ms);
+  try { return await fetch(url, { ...init, signal: ctrl.signal }); } finally { clearTimeout(timer); }
+}
+
+let rerenderTimer = 0;
+function rerenderSoon(hash) {
+  clearTimeout(rerenderTimer);
+  rerenderTimer = setTimeout(() => { if ((location.hash || '#/') === hash && state.me && !isEditing()) route(); }, 60);
+}
+
+async function readBody(res) {
+  const text = await res.text();
+  try { return text ? JSON.parse(text) : null; } catch { return { message: text }; }
+}
+
 async function api(method, path, body) {
-  const isForm = body instanceof FormData;
   // 相对路径：部署在子路径（如 /patina/）下也能用
-  const res = await fetch('api' + path, {
+  const url = 'api' + path;
+  const isGet = method === 'GET';
+  if (isGet) {
+    const f = fresh.get(url);
+    if (f && Date.now() - f.at < 5000) return f.data;
+  }
+  const isForm = body instanceof FormData;
+  const init = {
     method,
     headers: body && !isForm ? { 'Content-Type': 'application/json' } : {},
     body: isForm ? body : body ? JSON.stringify(body) : undefined,
     credentials: 'same-origin',
-  });
-  const text = await res.text();
-  let data = null;
-  try { data = text ? JSON.parse(text) : null; } catch { data = { message: text }; }
+  };
+  // 超时：读 20 秒，写 30 秒，上传附件 2 分钟。网络出错时重试一次：读总是可以；写只有带 request_id 的（服务端按它去重，不会重复写入）
+  const ms = isForm ? 120000 : isGet ? 20000 : 30000;
+  const canRetry = isGet || (!!body && !isForm && !!body.request_id);
+  const run = async () => {
+    try { return await fetchWithTimeout(url, init, ms); } catch (err) {
+      if (!canRetry) throw err;
+      await sleep(1000);
+      return fetchWithTimeout(url, init, ms);
+    }
+  };
+  track(1);
+  const pending = run().finally(() => track(-1));
+
+  let res;
+  try {
+    if (isGet && 'caches' in window) {
+      // 0.9 秒内没回来、又有上次的内容：先显示上次的，拿到新的再重新渲染
+      res = await Promise.race([pending, sleep(900).then(() => null)]);
+      if (!res) {
+        const hit = await caches.match(new URL(url, location.href).href).catch(() => null);
+        const old = hit ? await hit.json().catch(() => null) : null;
+        if (old != null) {
+          net.stale = true;
+          netShow();
+          const hash = location.hash || '#/';
+          pending.then(async (r) => {
+            checkVersion(r);
+            if (r.ok) { fresh.set(url, { data: await readBody(r), at: Date.now() }); rerenderSoon(hash); }
+          }).catch(() => {}).finally(() => { net.stale = false; netShow(); });
+          return old;
+        }
+        res = await pending;
+      }
+    } else {
+      res = await pending;
+    }
+  } catch {
+    throw new ApiError(0, { message: navigator.onLine ? '网络太慢或服务器没有响应，请稍后再试' : '已离线，请连上网络后再试' });
+  }
+  checkVersion(res);
+  const fromCache = res.headers.get('X-From-Cache') === '1';
+  if (fromCache !== net.cached) { net.cached = fromCache; netShow(); }
+  const data = await readBody(res);
   if (res.status === 401 && path !== '/login') {
     state.me = null;
+    clearDataCache();
     showLogin();
     throw new ApiError(401, { message: '登录已失效，请重新登录' });
   }
   if (res.status === 403) throw new ApiError(403, { message: '没有权限：审阅者只能查看，用户管理和商品属性只有系统管理员能改' });
   if (!res.ok) throw new ApiError(res.status, data);
   return data;
+}
+
+// 退出、换人登录时清掉缓存的数据（页面框架和附件以外的接口数据）
+function clearDataCache() {
+  fresh.clear();
+  if ('caches' in window) caches.delete('patina-api').catch(() => {});
+  navigator.serviceWorker?.controller?.postMessage({ type: 'logout' });
 }
 
 // 把服务端的字段错误显示到 [data-err] 上，其余汇总到 .form-error
@@ -175,7 +295,7 @@ function fileChip(id, removable = false) {
   const m = state.files[id];
   const rm = removable ? `<button type="button" data-rm-file="${id}" title="移除">×</button>` : '';
   if (m?.content_type.startsWith('image/')) {
-    return `<span class="file-chip img"><a href="${fileUrl(id)}" target="_blank" rel="noopener" title="${esc(`${m.file_name} · ${fmtSize(m.size)}`)}"><img src="${fileUrl(id)}" alt="${esc(m.file_name)}" loading="lazy"></a>${rm}</span>`;
+    return `<span class="file-chip img"><a href="${fileUrl(id)}" target="_blank" rel="noopener" title="${esc(`${m.file_name} · ${fmtSize(m.size)}`)}"><img src="${fileUrl(id)}" alt="${esc(m.file_name)}" loading="lazy" decoding="async"></a>${rm}</span>`;
   }
   return `<span class="file-chip"><a href="${fileUrl(id)}" target="_blank" rel="noopener"${m ? ` title="${esc(fmtSize(m.size))}"` : ''}>📄 ${esc(fileName(id))}</a>${rm}</span>`;
 }
@@ -332,15 +452,30 @@ function changeRow(c, prev, withSn) {
     </div>`;
 }
 
+// 工单更新事件改了哪些项：项目 旧 → 新（契约 7.2；旧值由服务端从之前的事件推导）
+function woChanges(e) {
+  const o = e.old ?? {};
+  const chg = (label, old, now) => `<span class="chg"><span class="k">${label}</span>${old ? `<span class="old">${old}</span><span class="arrow">→</span>` : ''}${now}</span>`;
+  const parts = [];
+  if (e.title) parts.push(chg('标题', o.title ? esc(o.title) : '', esc(e.title)));
+  if (e.severity) parts.push(chg('严重程度', o.severity ? esc(SEVERITY[o.severity] ?? o.severity) : '', sevBadge(e.severity)));
+  if (e.deadline) parts.push(chg('截止', o.deadline ? esc(fmtDate(o.deadline)) : '', esc(fmtDate(e.deadline))));
+  if (e.assignee_name) parts.push(chg('责任人', o.assignee_name ? esc(o.assignee_name) : '', esc(e.assignee_name)));
+  return parts;
+}
+
 // 事件之二：工单事件的一行。点击打开工单预览
 function woEventRow(e, withSn) {
   const parts = [];
-  if (e.action === 'create') parts.push(`创建「${esc(e.title)}」`);
-  else if (e.title) parts.push(`更新 · 标题改为「${esc(e.title)}」`);
-  else parts.push(`「${esc(e.wo_title)}」${e.action === 'close' ? '关闭' : '更新'}`);
-  if (e.severity) parts.push(sevBadge(e.severity));
-  if (e.deadline) parts.push(`截止 ${esc(fmtDate(e.deadline))}`);
-  if (e.assignee_name) parts.push(e.action === 'create' ? `责任人 ${esc(e.assignee_name)}` : `转交给 ${esc(e.assignee_name)}`);
+  if (e.action === 'create') {
+    parts.push(`创建「${esc(e.title)}」`, sevBadge(e.severity));
+    if (e.deadline) parts.push(`截止 ${esc(fmtDate(e.deadline))}`);
+    if (e.assignee_name) parts.push(`责任人 ${esc(e.assignee_name)}`);
+  } else {
+    parts.push(`「${esc(e.wo_title)}」${e.action === 'close' ? '关闭' : '更新'}`);
+    const chg = woChanges(e);
+    if (chg.length) parts.push(chg.join(''));
+  }
   return `
     <div class="chg-row wo-row" data-wo="${esc(e.wo_id)}" title="点击查看工单">
       <span class="chg-time" title="${esc(fmtLocal(e.recorded_at))}">${esc(fmtShort(e.recorded_at))}</span>
@@ -381,6 +516,7 @@ function showLogin() {
     const btn = $('button', form);
     btn.disabled = true;
     try {
+      clearDataCache();
       state.me = await api('POST', '/login', { username: form.username.value, password: form.password.value });
       await startApp();
     } catch (err) {
@@ -800,13 +936,22 @@ function showItem(draft = null) {
     ...woEvents.map((e) => ({ at: e.recorded_at, src: 2, id: e.id, html: woEventRow(e, false) })),
   ].sort((a, b) => (a.at < b.at ? 1 : a.at > b.at ? -1 : b.src - a.src || b.id - a.id));
   const open = orders.filter((o) => o.status === 'open');
+  // 页头：名称作标题，SN 和建档、最近修改信息在下；标签紧随其后（契约 8.3：属性全部显示，名称和标签放在页头显示）
+  const name = s.cur.name?.v;
   $('#app').innerHTML = `
-    <div class="page-head">
-      <a href="#/">← 商品</a>
-      <h1 class="item-title">${esc(item.item_code)}</h1>
-      <span class="sub">建档于 ${esc(fmtLocal(item.created_at))} · ${esc(item.created_by)}</span>
+    <div class="crumb"><a href="#/">商品</a> / <span class="mono">${esc(item.item_code)}</span></div>
+    <div class="item-head">
+      <div class="titles">
+        <h1${name ? '' : ' class="item-title"'}>${esc(name ?? item.item_code)}</h1>
+        <div class="meta"><span class="mono">${esc(item.item_code)}</span> · 建档于 ${esc(fmtLocal(item.created_at))} · ${esc(item.created_by)}${s.last && changes.length > 1 ? ` · 最近修改 ${esc(fmtShort(s.last.recorded_at))} · ${esc(s.last.user_name)}` : ''}</div>
+      </div>
+      <div class="actions w-only" id="item-actions">
+        <a class="button" href="#/work-orders/new/${encodeURIComponent(itemView.code)}">新建工单</a>
+        <button class="primary" id="maintain" type="button">维护</button>
+      </div>
     </div>
-    <section class="panel state" id="state-panel"></section>
+    <div class="item-tags" id="item-tags">${s.cur.tags ? fmtValue(s.cur.tags.a, s.cur.tags.v) : '<span class="faint">没有标签</span>'}</div>
+    <section class="state plain" id="state-panel"></section>
     ${open.length ? `<section class="panel open-wo">
       <div class="panel-head"><h2>处理中的工单</h2><span class="muted">${open.length} 个</span></div>
       <div class="wo-list">${open.map((o) => `
@@ -821,6 +966,7 @@ function showItem(draft = null) {
       <div class="chg-list">${events.map((x) => x.html).join('')}</div>
     </details>`;
   $('#history').addEventListener('toggle', (ev) => { itemView.historyOpen = ev.target.open; });
+  $('#maintain').onclick = () => { itemView.editing = true; showMaintainForm(s); };
   bindWorkOrderClicks($('#app'));
   if (itemView.editing) showMaintainForm(s, draft); else showStateCard(s);
 }
@@ -830,27 +976,22 @@ function showStateCard(s) {
   const attrs = formAttrs(s.cur);
   const extra = Object.keys(s.cur).filter((k) => !state.attrMap[k]).sort(byDictionary)
     .map((k) => ({ ...s.cur[k].a, is_system: false }));
-  const list = [...attrs, ...extra];
+  // 名称、标签已在页头显示
+  const list = [...attrs, ...extra].filter((a) => a.key !== 'name' && a.key !== 'tags');
   const panel = $('#state-panel');
+  panel.className = 'state plain';
+  $('#item-actions').hidden = false;
+  $('#item-tags').hidden = false;
   panel.innerHTML = `
-    <div class="panel-head">
-      <h2>当前信息</h2>
-      ${s.last ? `<span class="muted">最近修改 ${esc(fmtShort(s.last.recorded_at))} · ${esc(s.last.user_name)}</span>` : ''}
-      <span class="spacer"></span>
-      <a class="button w-only" href="#/work-orders/new/${encodeURIComponent(itemView.code)}">新建工单</a>
-      <button class="primary w-only" id="maintain" type="button">维护</button>
-    </div>
-    <div class="panel-body">
       <div class="kv-grid">
         ${list.map((a, i) => {
           const c = s.cur[a.key];
-          const wide = a.type === 'textarea' || a.type === 'tags' || a.type === 'files';
-          return `${groupTitle(list, i, a)}<div class="kv${wide ? ' wide' : ''}"${c ? ` title="${esc(`${fmtLocal(c.c.recorded_at)} · ${c.c.user_name}`)}"` : ''}>
+          // 多行文本占两列；附件有图片时占整行，其余各占一列
+          const span = a.type === 'textarea' ? ' span2' : a.type === 'files' && c ? ' wide' : '';
+          return `${groupTitle(list, i, a)}<div class="kv${span}"${c ? ` title="${esc(`${fmtLocal(c.c.recorded_at)} · ${c.c.user_name}`)}"` : ''}>
             <span class="k">${esc(c?.a.label ?? a.label)}</span><span class="v">${c ? fmtValue(c.a, c.v) : '<span class="faint">—</span>'}</span></div>`;
         }).join('')}
-      </div>
-    </div>`;
-  $('#maintain').onclick = () => { itemView.editing = true; showMaintainForm(s); };
+      </div>`;
   panel.onclick = (ev) => {
     const kv = ev.target.closest('.kv[title]');
     if (kv && isTouch() && !ev.target.closest('a')) toast(`${$('.k', kv).textContent}：${kv.title}`);
@@ -861,6 +1002,9 @@ function showMaintainForm(s, draft = null) {
   const attrs = formAttrs(s.cur);
   const requestId = uuid();
   const panel = $('#state-panel');
+  panel.className = 'panel state';
+  $('#item-actions').hidden = true;
+  $('#item-tags').hidden = true;
   panel.innerHTML = `
     <form id="maintain-form" novalidate>
       <div class="panel-head">
@@ -930,7 +1074,7 @@ async function renderEvents() {
     const page = await api('GET', '/events' + qs({ before, limit: 50 }));
     addFiles(page.attachments);
     $('#stream').insertAdjacentHTML('beforeend', page.events
-      .map((e) => (e.type === 'change' ? changeRow(e.change, null, true) : woEventRow(e.work_order, true))).join('')
+      .map((e) => (e.type === 'change' ? changeRow(e.change, e.change.prev, true) : woEventRow(e.work_order, true))).join('')
       || (before ? '' : '<div class="empty">还没有事件</div>'));
     before = page.next_before;
     $('#more').hidden = !before;
@@ -1102,10 +1246,8 @@ async function openWorkOrder(id) {
   addFiles(data.attachments);
   const evLine = (e) => {
     const what = [];
-    if (e.action !== 'create' && e.title) what.push(`标题改为「${esc(e.title)}」`);
-    if (e.action !== 'create' && e.severity) what.push(sevBadge(e.severity));
-    if (e.action !== 'create' && e.deadline) what.push(`截止 ${esc(fmtDate(e.deadline))}`);
-    if (e.assignee_name) what.push(e.action === 'create' ? `责任人 ${esc(e.assignee_name)}` : `转交给 ${esc(e.assignee_name)}`);
+    if (e.action === 'create') { if (e.assignee_name) what.push(`责任人 ${esc(e.assignee_name)}`); }
+    else if (woChanges(e).length) what.push(woChanges(e).join(''));
     return `<div class="wo-ev">
       <span class="chg-time">${esc(fmtShort(e.recorded_at))}</span>
       <span><b>${{ create: '创建', update: '更新', close: '关闭' }[e.action]}</b>${what.length ? ' · ' + what.join(' · ') : ''}
@@ -1128,12 +1270,16 @@ async function openWorkOrder(id) {
         <div class="kv"><span class="k">商品</span><span class="v">${o.item_code ? `<a href="${itemHref(o.item_code)}" data-close>${esc(o.item_code)}</a> <span class="muted">${esc(o.item_name ?? '')}</span>` : '<span class="faint">—</span>'}</span></div>
         <div class="kv"><span class="k">创建</span><span class="v">${esc(fmtLocal(o.created_at))} · ${esc(o.created_by)}</span></div>
       </div>
+      <h3 class="wo-ev-title">工单事件 <span class="muted">${data.events.length} 条</span></h3>
+      <div class="wo-evs">${data.events.map(evLine).join('')}</div>
       ${o.status === 'open' && canWrite() ? `
-      <form class="wo-act" novalidate>
-        <div class="wo-act-mode">
-          <label class="check"><input type="radio" name="action" value="update" checked>更新</label>
-          <label class="check"><input type="radio" name="action" value="close">关闭工单</label>
-        </div>
+      <div class="form-actions wo-act-bar">
+        <button type="button" class="primary" data-act="update">更新</button>
+        <button type="button" class="danger-outline" data-act="close">关闭工单</button>
+      </div>
+      <form class="wo-act" novalidate hidden>
+        <input type="hidden" name="action" value="update">
+        <h3 class="wo-act-title" data-act-title>更新工单</h3>
         <div class="error-box form-error" hidden></div>
         <div class="upd-only wo-act-grid">
           <div class="field"><label>标题</label><input name="title" maxlength="100" value="${esc(o.title)}"><div class="err" data-err="title"></div></div>
@@ -1152,10 +1298,8 @@ async function openWorkOrder(id) {
           <div class="file-editor" data-wo-files></div>
           <div class="err" data-err="attachments"></div>
         </div>
-        <div class="form-actions"><button class="primary" type="submit">保存</button></div>
+        <div class="form-actions"><button type="button" data-cancel>取消</button><button class="primary" type="submit">保存</button></div>
       </form>` : ''}
-      <h3 class="wo-ev-title">工单事件 <span class="muted">${data.events.length} 条</span></h3>
-      <div class="wo-evs">${data.events.map(evLine).join('')}</div>
     </div>`;
   $$('[data-close]', dlg).forEach((el) => el.addEventListener('click', () => dlg.close()));
   dlg.onclick = (ev) => { if (ev.target === dlg) dlg.close(); };
@@ -1164,15 +1308,30 @@ async function openWorkOrder(id) {
   if (form) {
     const requestId = uuid();
     mountFileEditor($('[data-wo-files]', form), []);
+    const bar = $('.wo-act-bar', dlg);
+    // 默认只看；点"更新"或"关闭工单"才展开对应的表单（取消则收起，已填的内容清掉）
+    const openForm = (action) => {
+      form.reset();
+      form.elements.action.value = action;
+      mountFileEditor($('[data-wo-files]', form), []);
+      showErrors(form, null);
+      sync();
+      bar.hidden = true;
+      form.hidden = false;
+      form.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+      form.elements.summary.focus({ preventScroll: true });
+    };
+    $$('[data-act]', bar).forEach((b) => { b.onclick = () => openForm(b.dataset.act); });
+    $('[data-cancel]', form).onclick = () => { form.hidden = true; bar.hidden = false; };
     const sync = () => {
       const closing = form.elements.action.value === 'close';
+      $('[data-act-title]', form).textContent = closing ? '关闭工单' : '更新工单';
       $('.upd-only', form).hidden = closing;
       $('[data-summary-label]', form).innerHTML = `${closing ? '结论' : '最新状态'}<span class="req">*</span>`;
       form.elements.summary.placeholder = closing ? '如 已更换定影器，客户确认正常' : '如 配件已到，约明天上门';
       $('button[type=submit]', form).textContent = closing ? '关闭工单' : '保存';
       $('button[type=submit]', form).classList.toggle('danger', closing);
     };
-    $$('[name=action]', form).forEach((r) => { r.onchange = sync; });
     form.addEventListener('submit', async (ev) => {
       ev.preventDefault();
       const closing = form.elements.action.value === 'close';
@@ -1635,6 +1794,50 @@ class AttrEditor {
   }
 }
 
+// ═════════════════════════ 流体玻璃 ═════════════════════════
+// 浮层（顶栏、底部标签栏、对话框、提示条、主按钮）的高光跟随鼠标或手指：写入 --gx / --gy（相对元素左上角的像素）。
+// Chrome / Edge 额外启用折射（SVG 位移滤镜，见 app.css 的 html.lg-refract）；系统要求减少动态效果时不跟随。
+(function liquidGlass() {
+  if (window.chrome && !/iPhone|iPad/.test(navigator.userAgent)) {
+    // 位移图：中间不偏移（128），靠近四边时朝内取样，像玻璃边缘把背后的内容折进来
+    const map = `<svg xmlns='http://www.w3.org/2000/svg' width='200' height='200' preserveAspectRatio='none'>
+      <defs>
+        <linearGradient id='x'><stop offset='0' stop-color='#f00'/><stop offset='.1' stop-color='#800000'/><stop offset='.9' stop-color='#800000'/><stop offset='1' stop-color='#000'/></linearGradient>
+        <linearGradient id='y' x2='0' y2='1'><stop offset='0' stop-color='#0f0'/><stop offset='.22' stop-color='#008000'/><stop offset='.78' stop-color='#008000'/><stop offset='1' stop-color='#000'/></linearGradient>
+      </defs>
+      <rect width='200' height='200' fill='url(#x)'/><rect width='200' height='200' fill='url(#y)' style='mix-blend-mode:screen'/></svg>`;
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.setAttribute('aria-hidden', 'true');
+    svg.style.cssText = 'position:absolute;width:0;height:0;overflow:hidden';
+    svg.innerHTML = `<filter id="lg-refract" x="0" y="0" width="100%" height="100%" color-interpolation-filters="sRGB">
+      <feImage href="data:image/svg+xml,${encodeURIComponent(map)}" preserveAspectRatio="none" result="map"/>
+      <feDisplacementMap in="SourceGraphic" in2="map" scale="18" xChannelSelector="R" yChannelSelector="G"/></filter>`;
+    document.body.appendChild(svg);
+    document.documentElement.classList.add('lg-refract');
+  }
+  const still = matchMedia('(prefers-reduced-motion: reduce)');
+  let x = 0, y = 0, target = null, frame = 0;
+  const paint = () => {
+    frame = 0;
+    if (still.matches) return;
+    const els = [$('#topbar'), $('#nav'), $('#toast:not([hidden])'), ...$$('dialog[open]'),
+      target?.closest?.('button.primary, a.button.primary'), ...$$('.form-actions')];
+    for (const el of els) {
+      if (!el) continue;
+      const r = el.getBoundingClientRect();
+      if (!r.width || r.bottom < -200 || r.top > innerHeight + 200) continue;
+      el.style.setProperty('--gx', `${Math.round(x - r.left)}px`);
+      el.style.setProperty('--gy', `${Math.round(y - r.top)}px`);
+    }
+  };
+  const move = (ev) => {
+    x = ev.clientX; y = ev.clientY; target = ev.target;
+    if (!frame) frame = requestAnimationFrame(paint);
+  };
+  addEventListener('pointermove', move, { passive: true });
+  addEventListener('pointerdown', move, { passive: true });
+})();
+
 // ═════════════════════════ 启动 ═════════════════════════
 
 $('#item-search').addEventListener('submit', async (ev) => {
@@ -1668,6 +1871,7 @@ $('#item-search-input').addEventListener('input', debounce(async (ev) => {
 async function logout() {
   await api('POST', '/logout').catch(() => {});
   state.me = null;
+  clearDataCache();
   location.hash = '#/';
   showLogin();
 }
@@ -1681,12 +1885,16 @@ let hiddenAt = 0;
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'hidden') { hiddenAt = Date.now(); return; }
   if (!state.me || Date.now() - hiddenAt < 30000) return;
-  const hash = location.hash || '#/';
-  const editing = itemView.editing || $$('dialog').some((d) => d.open)
-    || /^#\/(new|work-orders\/new|attributes)/.test(hash);
-  // 角色可能已被管理员修改：先刷新自己的信息（停用时会回到登录页）
-  if (!editing) api('GET', '/me').then((me) => { state.me = me; applyMe(); route(); }).catch(() => {});
+  // 角色可能已被管理员修改：先刷新自己的信息（停用时会回到登录页）；服务端更新过时，响应头会触发加载新版本
+  if (!isEditing()) api('GET', '/me').then((me) => { state.me = me; applyMe(); route(); }).catch(() => {});
 });
+
+// Service Worker：缓存页面框架和数据，网络慢、断网时也能打开（见 sw.js）
+if ('serviceWorker' in navigator && window.isSecureContext) {
+  navigator.serviceWorker.register('sw.js').catch(() => {});
+  navigator.serviceWorker.ready.then((r) => r.active?.postMessage({ type: 'version', version: APP_VERSION })).catch(() => {});
+}
+netShow();
 
 (async () => {
   try {

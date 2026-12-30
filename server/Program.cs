@@ -113,11 +113,29 @@ app.Use(async (ctx, next) =>
     }
 });
 
-app.UseDefaultFiles();
-// 前端文件每次都向服务端确认是否有更新（靠 ETag，未变化时返回 304）
+// 前端版本（见 FrontendVersion）：每个响应带版本号；index.html 由这里输出，不缓存
+var frontend = new FrontendVersion(app.Environment.WebRootPath);
+app.Use(async (ctx, next) =>
+{
+    var v = frontend.Version;
+    ctx.Response.Headers["X-Patina-Version"] = v;
+    var path = ctx.Request.Path.Value;
+    if (HttpMethods.IsGet(ctx.Request.Method) && (path is "/" or "" or "/index.html"))
+    {
+        ctx.Response.ContentType = "text/html; charset=utf-8";
+        ctx.Response.Headers.CacheControl = "no-cache";
+        ctx.Response.Headers.ETag = $"\"{v}\"";
+        if (ctx.Request.Headers.IfNoneMatch == $"\"{v}\"") { ctx.Response.StatusCode = 304; return; }
+        await ctx.Response.WriteAsync(frontend.IndexHtml);
+        return;
+    }
+    await next();
+});
 app.UseStaticFiles(new StaticFileOptions
 {
-    OnPrepareResponse = ctx => ctx.Context.Response.Headers.CacheControl = "no-cache",
+    // 带版本号的地址（?v=…）内容永不变化，长期缓存；其余（sw.js、图标、manifest）每次向服务端确认（ETag，未变化时 304）
+    OnPrepareResponse = ctx => ctx.Context.Response.Headers.CacheControl =
+        ctx.Context.Request.Query.ContainsKey("v") ? "public, max-age=31536000, immutable" : "no-cache",
 });
 app.UseAuthentication();
 app.UseAuthorization();

@@ -19,11 +19,17 @@ public sealed record WorkOrderEventInput(
 
 public sealed record WorkOrderWriteResult(long Id, bool Duplicate, string WoId);
 
-/// <summary>一条工单事件。Title、Severity、Deadline 为这条事件设置的值（没改则为空）；WoTitle、ItemCode 为工单的当前标题和绑定的商品。</summary>
+/// <summary>
+/// 一条工单事件。Title、Severity、Deadline、AssigneeName 为这条事件设置的值（没改则为空）；WoTitle、ItemCode 为工单的当前标题和绑定的商品。
+/// Old 为更新事件所改各项在这条事件之前的值（契约 7.2）；创建、关闭事件为空。
+/// </summary>
 public sealed record WorkOrderEventDto(
     long Id, string WoId, string WoNo, string WoTitle, string Action, string? ItemCode,
     string? Title, string? Severity, string? Deadline, string? Summary, List<long> Attachments,
-    int? AssigneeId, string? AssigneeName, string UserName, string RecordedAt);
+    int? AssigneeId, string? AssigneeName, string UserName, string RecordedAt, WorkOrderOldDto? Old);
+
+/// <summary>更新事件所改各项的旧值：只有这条事件改了的项才有值（截止日期原来没有时为空）。</summary>
+public sealed record WorkOrderOldDto(string? Title, string? Severity, string? Deadline, string? AssigneeName);
 
 /// <summary>工单的当前状态（契约 7.1），全部从事件推导。</summary>
 public sealed record WorkOrderDto(
@@ -251,6 +257,7 @@ public sealed class WorkOrderStore(Db db)
         public string LastUser = "";
         public int Count;
         public readonly List<string> Texts = []; // 检索用：历次标题和简介
+        public readonly Dictionary<long, WorkOrderOldDto> Olds = []; // 更新事件 id → 所改各项的旧值
     }
 
     sealed record Raw(long Id, string WoId, string Action, string? ItemCode, string? Title, string? Severity,
@@ -286,6 +293,12 @@ public sealed class WorkOrderStore(Db db)
             events.Add(e);
             if (!states.TryGetValue(e.WoId, out var s))
                 states[e.WoId] = s = new State { WoId = e.WoId, ItemCode = e.ItemCode, CreatedAt = e.RecordedAt, CreatedBy = e.UserName };
+            if (e.Action == "update" && (e.Title ?? e.Severity ?? e.Deadline ?? e.AssigneeName) is not null)
+                s.Olds[e.Id] = new(
+                    e.Title is null ? null : s.Title,
+                    e.Severity is null ? null : s.Severity,
+                    e.Deadline is null ? null : s.Deadline,
+                    e.AssigneeId is null ? null : s.AssigneeName);
             if (e.Title is not null) { s.Title = e.Title; s.Texts.Add(e.Title); }
             if (e.Severity is not null) s.Severity = e.Severity;
             if (e.Deadline is not null) s.Deadline = e.Deadline;
@@ -318,7 +331,7 @@ public sealed class WorkOrderStore(Db db)
 
     static WorkOrderEventDto EventDto(Raw e, State s) => new(
         e.Id, e.WoId, WoNo(e.WoId), s.Title, e.Action, s.ItemCode, e.Title, e.Severity, e.Deadline, e.Summary, e.Attachments,
-        e.AssigneeId, e.AssigneeName, e.UserName, e.RecordedAt);
+        e.AssigneeId, e.AssigneeName, e.UserName, e.RecordedAt, s.Olds.GetValueOrDefault(e.Id));
 
     /// <summary>工单列表（契约 8.6）：status 为 open（默认）、closed、all；assignee 为责任人的用户 id。</summary>
     public async Task<WorkOrderPage> ListAsync(string? q, string? status, string? severity, int? assignee)
@@ -394,6 +407,7 @@ public sealed class WorkOrderStore(Db db)
 
         await using var conn = await db.OpenAsync();
         var changes = await ItemStore.ChangesBeforeAsync(conn, t, src, id, limit + 1);
+        changes = await ItemStore.WithPrevAsync(conn, changes);
 
         var raws = new List<Raw>();
         await using (var cmd = conn.Sql(
