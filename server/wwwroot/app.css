@@ -198,6 +198,9 @@ table.items .num { text-align: right; font-variant-numeric: tabular-nums; }
 table.items td.marks { white-space: normal; min-width: 160px; }
 table.items td.summary-cell { white-space: normal; min-width: 180px; color: var(--muted); }
 table.items td.last { color: var(--muted); font-size: 13px; font-variant-numeric: tabular-nums; }
+.wo-table td.info { white-space: normal; min-width: 120px; }
+.wo-table td.c-item { white-space: normal; }
+.wo-table td.c-item .sn { white-space: nowrap; }
 .tag-table tr.inactive td { opacity: .5; }
 
 /* ── 商品页 ── */
@@ -247,6 +250,12 @@ a.mark { text-decoration: none; }
 .mark-opt::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--tag); }
 .mark-opt:hover { border-style: solid; background: var(--subtle); }
 .tag-editor { display: grid; gap: 10px; padding: 10px; border: 1px solid var(--line); border-radius: var(--radius-sm); background: #fff; }
+.people-editor { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; min-height: 34px; }
+.people-editor .people-add { width: auto; max-width: 180px; }
+.person + .person::before { content: "、"; }
+td.c-owner { white-space: nowrap; }
+.wo-act-grid .field.wide { grid-column: 1 / -1; }
+#item-actions:empty { display: none; }
 .tag-add { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 .tag-add .tag-input { width: 280px; max-width: 100%; height: 30px; padding: 0 10px; }
 .tag-lib { flex-basis: 100%; font-size: 13.5px; }
@@ -450,13 +459,16 @@ a.mark { text-decoration: none; }
   table.items thead { display: none; }
   table.items tr { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; padding: 12px 14px; border-bottom: 1px solid var(--line-soft); }
   table.items tr:last-child { border-bottom: 0; }
-  table.items td { display: block; padding: 0; border: 0; white-space: normal; min-width: 0; }
+  table.items td, table.items td:first-child, table.items td:last-child { display: block; padding: 0; border: 0; white-space: normal; min-width: 0; }
   table.items td.marks, table.items td.summary-cell { min-width: 0; flex-basis: 100%; }
   table.items td.empty, table.items td.loading { flex-basis: 100%; }
   table.items td.last { flex-basis: 100%; font-size: 12px; }
   table.items .c-num { display: none; }
   /* 商品：SN、名称 / 标签 / 最近修改 */
   .item-table td.info { flex: 1; text-align: right; }
+  .item-table td.c-owner { font-size: 12px; }
+  .item-table td.c-owner::before { content: "所有者 "; color: var(--muted); }
+  .item-table td.last { flex-basis: auto; margin-left: auto; }
   /* 工单：严重程度、标题 / 编号、截止、商品、状态 / 简介 / 最近更新 */
   .wo-table td.c-sev { order: 1; }
   .wo-table td.info { order: 2; flex: 1 1 200px; font-weight: 600; }
@@ -465,7 +477,7 @@ a.mark { text-decoration: none; }
   .wo-table td.c-item { order: 5; font-size: 13px; }
   .wo-table td.c-item:has(> .faint) { display: none; }
   .wo-table td.c-assignee { order: 5; font-size: 13px; }
-  .wo-table td.c-assignee::before { content: "责任人 "; color: var(--muted); }
+  .wo-table td.c-assignee::before { content: "所有者 "; color: var(--muted); }
   /* 用户：用户名、显示名、角色、状态 / 处理中工单 / 最近修改 */
   .user-table td.c-name { font-weight: 600; }
   .user-table td.c-role { margin-left: auto; }
@@ -549,7 +561,8 @@ html.lg-refract #topbar { backdrop-filter: url(#lg-refract) blur(18px) saturate(
   background: radial-gradient(520px 260px at var(--gx) var(--gy), rgba(255, 255, 255, .55), rgba(255, 255, 255, 0) 70%);
   transition: background-position .2s;
 }
-#topbar::after, #wo-dialog::after, #tag-dialog::after, #dlg::after, #toast::after {
+/* 对话框不用这圈描边：它会随内容滚动，停在中间；边缘高光由 box-shadow 画 */
+#topbar::after, #toast::after {
   content: ""; position: absolute; inset: 0; pointer-events: none; border-radius: inherit; z-index: 3;
   padding: 1px;
   background: radial-gradient(360px 220px at var(--gx) var(--gy), rgba(255, 255, 255, .95), rgba(255, 255, 255, .35) 45%, rgba(24, 24, 27, .07) 100%);

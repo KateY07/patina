@@ -9,7 +9,8 @@ public sealed record AttachmentMeta(long Id, string FileName, string ContentType
 public sealed record UploadResult(AttachmentMeta Attachment, bool Duplicate);
 
 /// <summary>
-/// 附件（契约 5.6、6.4）：图片和 PDF，≤ 10 MB，内容存数据库，按 SHA-256 去重，只追加。
+/// 附件（契约 5.6、6.4）：图片和 PDF，≤ 10 MB，内容存数据库，同一上传人的相同内容只存一份，只追加。
+/// 打开和引用都检查权限（契约 F7）：自己上传的，或被自己能看到的商品、工单引用的。
 /// 类型由文件头判断，不信任扩展名和客户端声明。
 /// </summary>
 public sealed class AttachmentStore(Db db)
@@ -35,7 +36,7 @@ public sealed class AttachmentStore(Db db)
         var name = FileName(file.FileName, type);
 
         await using var conn = await db.OpenAsync();
-        if (await FindAsync(conn, "a.sha256 = @s", ("@s", sha)) is { } existing) return new(existing, true);
+        if (await FindAsync(conn, "a.sha256 = @s AND a.user_id = @u", ("@s", sha), ("@u", userId)) is { } existing) return new(existing, true);
         try
         {
             await using var cmd = conn.Sql(
@@ -48,10 +49,18 @@ public sealed class AttachmentStore(Db db)
             var id = Convert.ToInt64(await cmd.ExecuteScalarAsync());
             return new((await FindAsync(conn, "a.id = @id", ("@id", id)))!, false);
         }
-        catch (MySqlException ex) when (ex.IsDuplicateKey("uk_attachment_sha256"))
+        catch (MySqlException ex) when (ex.IsDuplicateKey("uk_attachment_sha256_user"))
         {
-            return new((await FindAsync(conn, "a.sha256 = @s", ("@s", sha)))!, true);
+            return new((await FindAsync(conn, "a.sha256 = @s AND a.user_id = @u", ("@s", sha), ("@u", userId)))!, true);
         }
+    }
+
+    /// <summary>检查权限；没有权限与不存在一样返回 404。每次打开都要先调用（浏览器用缓存时也一样）。</summary>
+    public async Task CheckAsync(long id, Me me)
+    {
+        await using var conn = await db.OpenAsync();
+        if ((await UnusableAsync(conn, null, await Access.LoadAsync(conn, me), [id])).Count > 0)
+            throw new ApiException(404, "附件不存在或没有权限");
     }
 
     public async Task<(AttachmentMeta Meta, byte[] Content)> GetAsync(long id)
@@ -124,17 +133,40 @@ public sealed class AttachmentStore(Db db)
         };
     }
 
-    /// <summary>引用的附件 id 是否都存在（契约 W7）。返回不存在的 id。</summary>
-    internal static async Task<List<long>> MissingAsync(MySqlConnection conn, MySqlTransaction? tx, IReadOnlyCollection<long> ids)
+    /// <summary>这些附件中不存在或无权查看的（契约 W7、F7）。引用附件时也用它，避免把别人的附件挂到自己的商品上来查看。</summary>
+    internal static async Task<List<long>> UnusableAsync(MySqlConnection conn, MySqlTransaction? tx, Access access, IReadOnlyCollection<long> ids)
     {
         if (ids.Count == 0) return [];
+        MySqlCommand Command(string sql, params (string, object?)[] args) => tx is null ? conn.Sql(sql, args) : tx.Sql(sql, args);
+
         var list = ids.Distinct().ToList();
-        var sql = $"SELECT id FROM attachment WHERE id IN ({string.Join(", ", list.Select((_, i) => $"@a{i}"))})";
-        var args = list.Select((id, i) => ($"@a{i}", (object?)id)).ToArray();
-        var found = new HashSet<long>();
-        await using var cmd = tx is null ? conn.Sql(sql, args) : tx.Sql(sql, args);
-        await using var r = await cmd.ExecuteReaderAsync();
-        while (await r.ReadAsync()) found.Add(r.GetInt64(0));
-        return list.Where(id => !found.Contains(id)).ToList();
+        var uploader = new Dictionary<long, int>();
+        await using (var cmd = Command(
+            $"SELECT id, user_id FROM attachment WHERE id IN ({string.Join(", ", list.Select((_, i) => $"@a{i}"))})",
+            list.Select((id, i) => ($"@a{i}", (object?)id)).ToArray()))
+        await using (var r = await cmd.ExecuteReaderAsync())
+        {
+            while (await r.ReadAsync()) uploader[r.GetInt64(0)] = r.GetInt32(1);
+        }
+
+        var bad = new List<long>();
+        foreach (var id in list)
+        {
+            if (!uploader.TryGetValue(id, out var by)) { bad.Add(id); continue; }
+            if (access.SeesAll || by == access.Me.Id) continue;
+            // 引用过它的商品（含已移除的：历史看得到）和工单，有一个能看到即可
+            var ok = false;
+            await using var cmd = Command(
+                """
+                SELECT 1, item_code FROM item_change WHERE JSON_CONTAINS(changes, @id, '$.attachments.add')
+                UNION
+                SELECT 2, wo_id FROM work_order WHERE JSON_CONTAINS(attachments, @id)
+                """, ("@id", id.ToString()));
+            await using var r = await cmd.ExecuteReaderAsync();
+            while (await r.ReadAsync())
+                ok |= r.GetInt32(0) == 1 ? access.CanSeeItem(r.GetString(1)) : access.CanSeeOrder(r.GetString(1));
+            if (!ok) bad.Add(id);
+        }
+        return bad;
     }
 }

@@ -181,7 +181,7 @@ api.MapPost("/users", (CreateUserInput input, UserStore users, ClaimsPrincipal u
 api.MapPut("/users/{id:int}", (int id, UpdateUserInput input, UserStore users, ClaimsPrincipal user) =>
     users.UpdateAsync(id, input, Me.From(user).Id)).RequireAuthorization("admin");
 
-// 可指派为工单责任人的用户（所有人可读）
+// 可以做所有者、负责人的用户（所有人可读）
 api.MapGet("/assignees", (UserStore users) => users.AssigneesAsync());
 
 // ───────────────────────── 属性字典 ─────────────────────────
@@ -197,17 +197,17 @@ api.MapPost("/attributes", (NewAttributeInput input, AttributeStore attributes, 
 
 // ───────────────────────── 标签字典 ─────────────────────────
 
-api.MapGet("/tags", (TagStore tags) => tags.ListAsync());
+api.MapGet("/tags", (TagStore tags, ClaimsPrincipal user) => tags.ListAsync(Me.From(user)));
 
-api.MapPost("/tags", (TagInput input, TagStore tags, ClaimsPrincipal user) => tags.CreateAsync(input, Me.From(user).Id))
+api.MapPost("/tags", (TagInput input, TagStore tags, ClaimsPrincipal user) => tags.CreateAsync(input, Me.From(user)))
     .RequireAuthorization("write");
 
 api.MapPut("/tags/{id:int}", (int id, TagInput input, TagStore tags, ClaimsPrincipal user) =>
-    tags.UpdateAsync(id, input, Me.From(user).Id)).RequireAuthorization("write");
+    tags.UpdateAsync(id, input, Me.From(user))).RequireAuthorization("write");
 
 // ───────────────────────── 附件 ─────────────────────────
 
-// multipart/form-data，字段名 file。相同内容返回已有的附件（duplicate = true）
+// multipart/form-data，字段名 file。自己上传过相同内容时返回已有的附件（duplicate = true）
 api.MapPost("/attachments", async (HttpRequest request, AttachmentStore attachments, ClaimsPrincipal user) =>
 {
     if (!request.HasFormContentType) throw new ValidationException("file", "请用 multipart/form-data 上传");
@@ -215,12 +215,16 @@ api.MapPost("/attachments", async (HttpRequest request, AttachmentStore attachme
     return await attachments.UploadAsync(form.Files.GetFile("file"), Me.From(user).Id);
 }).RequireAuthorization("write");
 
-// 附件内容不会变化，可长期缓存；类型已由服务端判定，禁止浏览器另行猜测
-api.MapGet("/attachments/{id:long}", async (long id, AttachmentStore attachments, HttpContext http) =>
+// 每次打开都检查权限（契约 F7），所以浏览器不能直接用缓存，要先向服务端确认；内容不会变化，有权限时返回 304。类型已由服务端判定，禁止浏览器另行猜测
+api.MapGet("/attachments/{id:long}", async (long id, AttachmentStore attachments, ClaimsPrincipal user, HttpContext http) =>
 {
+    await attachments.CheckAsync(id, Me.From(user));
+    var etag = $"\"a{id}\"";
+    http.Response.Headers.ETag = etag;
+    http.Response.Headers.CacheControl = "private, no-cache";
+    if (http.Request.Headers.IfNoneMatch == etag) return Results.StatusCode(304);
     var (meta, content) = await attachments.GetAsync(id);
     http.Response.Headers.XContentTypeOptions = "nosniff";
-    http.Response.Headers.CacheControl = "private, max-age=31536000, immutable";
     http.Response.Headers.ContentDisposition =
         new Microsoft.Net.Http.Headers.ContentDispositionHeaderValue("inline") { FileNameStar = meta.FileName }.ToString();
     return Results.Bytes(content, meta.ContentType);
@@ -229,57 +233,67 @@ api.MapGet("/attachments/{id:long}", async (long id, AttachmentStore attachments
 // ───────────────────────── 商品、修改记录与事件 ─────────────────────────
 
 api.MapPost("/items", (CreateItemInput input, ItemStore items, ClaimsPrincipal user) =>
-    items.CreateAsync(input, Me.From(user).Id)).RequireAuthorization("write");
+    items.CreateAsync(input, Me.From(user))).RequireAuthorization("write");
 
-api.MapGet("/items", (ItemStore items, string? q, string? tag) => items.ListAsync(q, tag));
+api.MapGet("/items", (ItemStore items, ClaimsPrincipal user, string? q, string? tag) => items.ListAsync(q, tag, Me.From(user)));
 
-// 商品码可能含 "/"，因此用查询参数传递。未建档返回 404
-// 返回商品、它的修改记录，以及它所绑的工单和工单事件（界面合并为"事件"）；
-// 另附标签字典（当前标签按最新定义显示）和涉及的附件的元数据
-api.MapGet("/item", async (string code, ItemStore items, WorkOrderStore workOrders, TagStore tags, Db db) =>
+// 商品码可能含 "/"，因此用查询参数传递。未建档或无权查看返回 404
+// 返回商品、它的修改记录，以及它所绑的（自己能看到的）工单和工单事件（界面合并为"事件"）；
+// 另附标签字典（当前标签按最新定义显示）和涉及的附件的元数据、用户的名字；
+// can_edit、can_manage 为当前用户的权限（契约 10.3）
+api.MapGet("/item", async (string code, ItemStore items, WorkOrderStore workOrders, ClaimsPrincipal user, Db db) =>
 {
     var errors = new List<FieldError>();
     var itemCode = ItemStore.NormalizeItemCode(code, errors);
     if (errors.Count > 0) throw new ValidationException(errors);
-    var item = await items.GetAsync(itemCode) ?? throw new ApiException(404, $"商品 {itemCode} 未建档");
-    var (orders, orderEvents) = await workOrders.ForItemAsync(itemCode);
-    var changes = await items.HistoryAsync(itemCode);
     await using var conn = await db.OpenAsync();
+    var access = await Access.LoadAsync(conn, Me.From(user));
+    var item = (access.CanSeeItem(itemCode) ? await items.GetAsync(itemCode) : null) ?? throw access.ItemNotFound(itemCode);
+    var (orders, orderEvents) = await workOrders.ForItemAsync(conn, access, itemCode);
+    var changes = await items.HistoryAsync(itemCode);
     var attachments = await AttachmentStore.MetaAsync(conn,
         ItemStore.AttachmentIds(changes).Concat(WorkOrderStore.AttachmentIds(orderEvents)));
-    return new { item, changes, work_orders = orders, work_order_events = orderEvents, tags = await tags.ListAsync(), attachments };
+    return new
+    {
+        item, changes, work_orders = orders, work_order_events = orderEvents, tags = await TagStore.ListAsync(conn, access), attachments,
+        people = await ItemStore.PeopleAsync(conn, changes),
+        can_edit = access.CanEditItem(itemCode), can_manage = access.CanManageItem(itemCode),
+    };
 });
 
 // 维护：只传改动的属性
 api.MapPost("/item/changes", (string code, MaintainInput input, ItemStore items, ClaimsPrincipal user) =>
-    items.MaintainAsync(code, input, Me.From(user).Id)).RequireAuthorization("write");
+    items.MaintainAsync(code, input, Me.From(user))).RequireAuthorization("write");
 
-// 全部事件：修改记录与工单事件按时间合并，游标分页
-api.MapGet("/events", (WorkOrderStore workOrders, string? before, int? limit) => workOrders.EventsAsync(before, limit ?? 50));
+// 全部事件（自己能看到的）：修改记录与工单事件按时间合并，游标分页
+api.MapGet("/events", (WorkOrderStore workOrders, ClaimsPrincipal user, string? before, int? limit) =>
+    workOrders.EventsAsync(before, limit ?? 50, Me.From(user)));
 
-api.MapGet("/suggest/items", (ItemStore items, string? q) => items.SuggestAsync(q));
+// editable=true：只提示能改的商品（绑定工单用）
+api.MapGet("/suggest/items", (ItemStore items, ClaimsPrincipal user, string? q, bool? editable) =>
+    items.SuggestAsync(q, Me.From(user), editable == true));
 
 // ───────────────────────── 工单 ─────────────────────────
 
 api.MapPost("/work-orders", (CreateWorkOrderInput input, WorkOrderStore workOrders, ClaimsPrincipal user) =>
-    workOrders.CreateAsync(input, Me.From(user).Id)).RequireAuthorization("write");
+    workOrders.CreateAsync(input, Me.From(user))).RequireAuthorization("write");
 
-// assignee：责任人的用户 id，或 me（自己）
+// assignee：所有者或负责人的用户 id，或 me（自己）
 api.MapGet("/work-orders", (WorkOrderStore workOrders, ClaimsPrincipal user, string? q, string? status, string? severity, string? assignee) =>
     workOrders.ListAsync(q, status, severity,
-        assignee == "me" ? Me.From(user).Id : int.TryParse(assignee, out var a) ? a : null));
+        assignee == "me" ? Me.From(user).Id : int.TryParse(assignee, out var a) ? a : null, Me.From(user)));
 
-api.MapGet("/work-order", (string id, WorkOrderStore workOrders) => workOrders.GetAsync(id));
+api.MapGet("/work-order", (string id, WorkOrderStore workOrders, ClaimsPrincipal user) => workOrders.GetAsync(id, Me.From(user)));
 
 // 更新或关闭工单
 api.MapPost("/work-order/events", (string id, WorkOrderEventInput input, WorkOrderStore workOrders, ClaimsPrincipal user) =>
-    workOrders.AddEventAsync(id, input, Me.From(user).Id)).RequireAuthorization("write");
+    workOrders.AddEventAsync(id, input, Me.From(user))).RequireAuthorization("write");
 
 app.Run();
 
 record LoginInput(string? Username, string? Password);
 
-record Me(int Id, string Username, string DisplayName, string Role)
+public record Me(int Id, string Username, string DisplayName, string Role)
 {
     public static Me From(ClaimsPrincipal user) => new(
         int.Parse(user.FindFirstValue(ClaimTypes.NameIdentifier)!),

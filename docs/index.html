@@ -178,7 +178,7 @@
 
 <main id="top">
   <div class="hero">
-    <span class="pill"><span class="dot"></span><b>v1.9.1</b> · 开源 · 原型</span>
+    <span class="pill"><span class="dot"></span><b>v1.10</b> · 开源 · 原型</span>
     <h1>每件物品的<br><span class="grad">完整履历</span></h1>
     <p class="lead">Patina 以时间线记录每件商品、每个工单的全部变化。记录只会叠加，不能改写；你看到的现状，是全部历史一层层叠出来的结果。</p>
     <div class="ctas">
@@ -196,12 +196,12 @@
           <div class="kv">
             <span>严重程度<b><span class="sev c">特急</span></b></span>
             <span>截止日期<b>2027-01-02</b></span>
-            <span>责任人<b>张工</b></span>
+            <span>所有者<b>张工</b></span>
             <span>商品<b>SN-2026-0004 激光打印机</b></span>
           </div>
           <div class="ev"><span class="t">12-30 10:35</span><span><b>更新</b> · <span class="c"><span class="k">严重程度：</span><span class="o">紧急 → </span><span class="sev c">特急</span></span><span class="s">客户催促，升级为特急</span></span><span class="u">测试用户</span></div>
-          <div class="ev"><span class="t">12-29 15:00</span><span><b>更新</b> · <span class="c"><span class="k">标题：</span><span class="o">频繁卡纸 → </span>频繁卡纸（定影器）</span><span class="c"><span class="k">责任人：</span><span class="o">李工 → </span>张工</span><span class="s">已上门，确认定影器磨损，配件已订；转张工跟进更换</span></span><span class="u">李工</span></div>
-          <div class="ev"><span class="t">12-28 11:00</span><span><b>创建</b> · <span class="sev u">紧急</span> · 责任人 李工<span class="s">客户来电反映每天卡纸数次，待上门检查</span></span><span class="u">测试用户</span></div>
+          <div class="ev"><span class="t">12-29 15:00</span><span><b>更新</b> · <span class="c"><span class="k">标题：</span><span class="o">频繁卡纸 → </span>频繁卡纸（定影器）</span><span class="c"><span class="k">所有者：</span><span class="o">李工 → </span>张工</span><span class="s">已上门，确认定影器磨损，配件已订；转张工跟进更换</span></span><span class="u">李工</span></div>
+          <div class="ev"><span class="t">12-28 11:00</span><span><b>创建</b> · <span class="sev u">紧急</span> · 所有者 李工<span class="s">客户来电反映每天卡纸数次，待上门检查</span></span><span class="u">测试用户</span></div>
         </div>
       </div>
     </div>
@@ -213,7 +213,7 @@
     <p class="sub">Patina（包浆）是器物经年累月形成的表层痕迹。本系统同理：商品和工单不存“当前状态”，只存一条条事件；现状永远由事件推导出来。</p>
     <div class="grid">
       <div class="card"><div class="ico">⟳</div><h3>只追加</h3><p>建档、维护、工单的创建、更新、关闭，各写一条事件。改错了就再记一次，错的那条照样留在历史里，不提供删改。</p></div>
-      <div class="card"><div class="ico cu">≡</div><h3>现状 = 事件叠加</h3><p>商品的属性、工单的标题、严重程度、责任人，都是把事件按顺序叠起来得到的。所以每一项都能看到“旧 → 新”，并且知道是谁、在什么时候改的。</p></div>
+      <div class="card"><div class="ico cu">≡</div><h3>现状 = 事件叠加</h3><p>商品的属性、工单的标题、严重程度、所有者，都是把事件按顺序叠起来得到的。所以每一项都能看到“旧 → 新”，并且知道是谁、在什么时候改的。</p></div>
       <div class="card"><div class="ico">◎</div><h3>记录自描述</h3><p>每条记录都带着保存那一刻的属性定义和标签快照。字典以后改名、改色、停用，历史仍按当时的样子显示。</p></div>
     </div>
   </section>
@@ -223,11 +223,11 @@
     <h2>够用，而且保持简单</h2>
     <p class="sub">一物一码。扫码或输入 SN 就能打开商品；商品和工单的所有事件合并在一条时间线上。</p>
     <div class="grid">
-      <div class="card"><div class="ico">▦</div><h3>商品与属性</h3><p>基本属性是名称、标签、备注、附件，其余由用户在属性字典里定义：文本、数字、日期、是/否。所有属性都直接显示。</p></div>
+      <div class="card"><div class="ico">▦</div><h3>商品与属性</h3><p>基本属性是名称、标签、所有者、负责人、备注、附件，其余由用户在属性字典里定义：文本、数字、日期、是/否。所有属性都直接显示。</p></div>
       <div class="card"><div class="ico cu">#</div><h3>标签字典</h3><p>标签有组别、颜色、描述，名称不重复，只能停用不能删除。型号、规格、位置都用标签表示。</p></div>
-      <div class="card"><div class="ico">▤</div><h3>工单</h3><p>严重程度、截止日期、责任人、绑定的商品。可以转交，也可以补记一个已经完成的工单。逾期的标红。</p></div>
+      <div class="card"><div class="ico">▤</div><h3>工单</h3><p>严重程度、截止日期、所有者、负责人、绑定的商品。可以转交，也可以补记一个已经完成的工单。逾期的标红。</p></div>
       <div class="card"><div class="ico cu">⎙</div><h3>附件</h3><p>图片和 PDF 存在数据库里，按内容去重；较大的图片在上传前压缩。商品和工单事件都可以带多个附件。</p></div>
-      <div class="card"><div class="ico">◐</div><h3>角色</h3><p>系统管理员、用户、审阅者三种角色。审阅者只能查看。停用账号、改角色、改密码立即生效。</p></div>
+      <div class="card"><div class="ico">◐</div><h3>角色与权限</h3><p>用户只能看到自己是所有者或负责人的商品和工单；系统管理员和审阅者能看全部，审阅者不能修改。停用账号、改角色、改密码立即生效。</p></div>
       <div class="card"><div class="ico cu">▯</div><h3>手机与 iOS</h3><p>手机上用底部标签栏，列表显示为卡片。可以添加到 iPhone 主屏幕作为全屏应用，登录保持 30 天。</p></div>
     </div>
   </section>
@@ -239,7 +239,7 @@
     <div class="layers">
       <div class="layer"><span class="n">L1</span><p><b>应用</b>：代码对事件表只执行 INSERT，同一请求带同一个 <code>request_id</code>，重试不会写出重复记录。</p></div>
       <div class="layer"><span class="n">L2</span><p><b>数据库账号</b>：应用账号对事件表没有 UPDATE / DELETE 权限，对用户表只能写指定的列。</p></div>
-      <div class="layer"><span class="n">L3</span><p><b>触发器</b>：拦截修改和删除，写入时间由数据库生成；写入时还检查工单状态、写入人的角色、责任人是否有效。</p></div>
+      <div class="layer"><span class="n">L3</span><p><b>触发器</b>：拦截修改和删除，写入时间由数据库生成；写入时还检查工单状态、写入人的角色、所有者是否有效。</p></div>
     </div>
     <div class="stack">
       <span class="chip">MariaDB 10.11+ · InnoDB · utf8mb4</span>
@@ -280,7 +280,7 @@
     <h2>在自己的电脑上运行</h2>
     <p class="sub">需要 .NET SDK 和 MariaDB。详细步骤见仓库的 <a href="https://github.com/KateY07/patina#readme">README</a>，表结构和规则见<a href="https://github.com/KateY07/patina/blob/main/%E5%AD%98%E5%82%A8%E6%9E%B6%E6%9E%84%E5%A5%91%E7%BA%A6.md">存储架构契约</a>。</p>
     <ol class="steps">
-      <li><b>建库</b>：按编号依次执行 <code>db/V001</code> 到 <code>V004</code>；执行 <code>V004</code> 前，先把其中的占位符换成应用账号的密码。</li>
+      <li><b>建库</b>：按编号依次执行 <code>db/V001</code> 到 <code>V005</code>；执行 <code>V004</code> 前，先把其中的占位符换成应用账号的密码。</li>
       <li><b>配置连接</b>：新建 <code>server/appsettings.Local.json</code>，写入连接串。这个文件不要提交到仓库。</li>
       <li><b>启动</b>：运行 <code>dotnet run --project server</code>，然后打开 <code>http://127.0.0.1:5080</code>。</li>
       <li><b>部署到子路径</b>（可选）：设置 <code>PathBase=/patina</code>，再让反向代理把 <code>/patina/*</code> 原样转发过来（保留前缀）。</li>
@@ -289,7 +289,7 @@
 </main>
 
 <footer>
-  <span>Patina · 存储架构契约 v1.9.1</span>
+  <span>Patina · 存储架构契约 v1.10</span>
   <span><a href="https://github.com/KateY07/patina">GitHub</a></span>
 </footer>
 </body>

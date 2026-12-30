@@ -9,7 +9,7 @@ public sealed record CreateItemInput(string? RequestId, string? ItemCode, JsonOb
 
 /// <summary>
 /// 一次维护：只传改动的属性。普通属性为新值，null 或空字符串表示清空；
-/// 标签、附件为 {"add":[...],"remove":[...]}：标签可以是 id 或名称，附件是 id。
+/// 标签、附件、负责人为 {"add":[...],"remove":[...]}：标签可以是 id 或名称，附件、负责人是 id。所有者为用户 id。
 /// </summary>
 public sealed record MaintainInput(string? RequestId, JsonObject? Changes, string? Note);
 
@@ -26,7 +26,8 @@ public sealed record ChangeDto(
     JsonObject? Prev = null);
 
 public sealed record ItemRow(
-    string ItemCode, string CreatedAt, string? Name, List<int> Tags, string LastAt, string LastUser, int ChangeCount);
+    string ItemCode, string CreatedAt, string? Name, List<int> Tags, PersonDto? Owner, List<PersonDto> Members,
+    string LastAt, string LastUser, int ChangeCount);
 
 /// <summary>商品列表；Tags 为整个标签字典（带使用次数），用于显示和筛选。</summary>
 public sealed record ItemPage(List<ItemRow> Items, int Total, List<TagDto> Tags);
@@ -44,9 +45,10 @@ public sealed partial class ItemStore(Db db)
 
     // ───────────────────────── 写入 ─────────────────────────
 
-    /// <summary>建档：插入建档行（契约 9.1）。名称必填。输入中新出现的标签在同一事务中新建。</summary>
-    public async Task<WriteResult> CreateAsync(CreateItemInput input, int userId)
+    /// <summary>建档：插入建档行（契约 9.1）。名称必填。所有者不填则为自己。输入中新出现的标签在同一事务中新建。</summary>
+    public async Task<WriteResult> CreateAsync(CreateItemInput input, Me me)
     {
+        var userId = me.Id;
         var requestId = RequestId(input.RequestId);
         await using var conn = await db.OpenAsync();
         if (await FindByRequestAsync(conn, requestId) is { } existing) return existing;
@@ -65,13 +67,17 @@ public sealed partial class ItemStore(Db db)
             else
                 changes[key] = node?.DeepClone();
         }
+        if (AttributeSchema.IsEmpty(changes["owner"])) changes["owner"] = (long)userId;
         if (errors.Count > 0) throw new ValidationException(errors);
-        if (await ItemExistsAsync(conn, itemCode)) throw new ApiException(409, $"商品 {itemCode} 已建档");
+        var access = await Access.LoadAsync(conn, me);
+        // SN 被自己看不到的商品占用：只说已被占用（契约 R6）
+        var taken = new ApiException(409, access.CanSeeItem(itemCode) ? $"商品 {itemCode} 已建档" : $"SN {itemCode} 已被占用，请联系系统管理员");
+        if (await ItemExistsAsync(conn, itemCode)) throw taken;
 
         await using var tx = await conn.BeginTransactionAsync();
         try
         {
-            var (normalized, defs) = await NormalizeAsync(tx, changes, new Dictionary<string, JsonNode>(), dictionary, userId, errors);
+            var (normalized, defs) = await NormalizeAsync(tx, changes, new Dictionary<string, JsonNode>(), dictionary, access, errors);
             if (!normalized.ContainsKey("name") && !errors.Any(e => e.Field == "changes.name")) errors.Add(new("changes.name", "「名称」必填"));
             if (errors.Count > 0) throw new ValidationException(errors);
             var id = await InsertAsync(tx, requestId, itemCode, true, normalized, defs, note, userId);
@@ -81,7 +87,7 @@ public sealed partial class ItemStore(Db db)
         catch (MySqlException ex) when (ex.IsDuplicateKey("uk_item_change_create"))
         {
             await tx.RollbackAsync();
-            throw new ApiException(409, $"商品 {itemCode} 已建档");
+            throw taken;
         }
         catch (MySqlException ex) when (ex.IsDuplicateKey("uk_item_change_request"))
         {
@@ -90,9 +96,10 @@ public sealed partial class ItemStore(Db db)
         }
     }
 
-    /// <summary>维护：与当前状态比较，只保存真正有变化的属性；一项都没变时报错。</summary>
-    public async Task<WriteResult> MaintainAsync(string rawCode, MaintainInput input, int userId)
+    /// <summary>维护：与当前状态比较，只保存真正有变化的属性；一项都没变时报错。须是所有者、负责人或系统管理员（契约 U6）。</summary>
+    public async Task<WriteResult> MaintainAsync(string rawCode, MaintainInput input, Me me)
     {
+        var userId = me.Id;
         var requestId = RequestId(input.RequestId);
         await using var conn = await db.OpenAsync();
         if (await FindByRequestAsync(conn, requestId) is { } existing) return existing;
@@ -100,7 +107,9 @@ public sealed partial class ItemStore(Db db)
         var errors = new List<FieldError>();
         var itemCode = NormalizeItemCode(rawCode, errors);
         if (errors.Count > 0) throw new ValidationException(errors);
-        if (!await ItemExistsAsync(conn, itemCode)) throw new ApiException(404, $"商品 {itemCode} 未建档");
+        var access = await Access.LoadAsync(conn, me);
+        if (!access.CanSeeItem(itemCode) || !await ItemExistsAsync(conn, itemCode)) throw access.ItemNotFound(itemCode);
+        if (!access.CanEditItem(itemCode)) throw new ApiException(403, "只有商品的所有者、负责人和系统管理员能维护它");
 
         var note = NormalizeNote(input.Note, errors);
         var dictionary = await AttributeStore.LoadMapAsync(conn);
@@ -111,7 +120,8 @@ public sealed partial class ItemStore(Db db)
         try
         {
             // 新出现的标签与修改记录在同一事务内写入（契约 U5）；校验失败时一起回滚
-            var (normalized, defs) = await NormalizeAsync(tx, input.Changes ?? [], current, dictionary, userId, errors);
+            var (normalized, defs) = await NormalizeAsync(tx, input.Changes ?? [], current, dictionary, access, errors);
+            if ((normalized.ContainsKey("owner") || normalized.ContainsKey("members")) && !access.CanManageItem(itemCode)) throw Access.ManageDenied;
             if (errors.Count == 0 && normalized.Count == 0) errors.Add(new("changes", "没有改动"));
             if (errors.Count > 0) throw new ValidationException(errors);
             var id = await InsertAsync(tx, requestId, itemCode, false, normalized, defs, note, userId);
@@ -125,7 +135,10 @@ public sealed partial class ItemStore(Db db)
         }
     }
 
-    static bool IsSet(JsonObject def) => (string?)def["type"] is "tags" or "files";
+    static bool IsSet(JsonObject def) => IsSetType((string?)def["type"]);
+
+    /// <summary>集合类型：修改记录中写增减。</summary>
+    static bool IsSetType(string? type) => type is "tags" or "files" or "users";
 
     /// <summary>
     /// 校验并规范化改动：属性必须在字典中；已停用的属性只能清空；名称不能清空；
@@ -133,8 +146,10 @@ public sealed partial class ItemStore(Db db)
     /// </summary>
     static async Task<(JsonObject Changes, JsonObject Defs)> NormalizeAsync(
         MySqlTransaction tx, JsonObject input, IReadOnlyDictionary<string, JsonNode> current,
-        IReadOnlyDictionary<string, AttributeDto> dictionary, int userId, List<FieldError> errors)
+        IReadOnlyDictionary<string, AttributeDto> dictionary, Access access, List<FieldError> errors)
     {
+        var userId = access.Me.Id;
+        input = WithoutOwnerInMembers(input, current);
         var changes = new JsonObject();
         var defs = new JsonObject();
         foreach (var (key, node) in input)
@@ -163,12 +178,18 @@ public sealed partial class ItemStore(Db db)
                     foreach (var id in add.Concat(remove).Distinct())
                         if (tags.TryGetValue((int)id, out var t)) snapshot[id.ToString()] = TagStore.Snapshot(t);
                 }
+                else if ((string)def["type"]! == "users")
+                {
+                    add = Numbers(node?["add"], label, field, errors);
+                    remove = Numbers(node?["remove"], label, field, errors);
+                    foreach (var id in add.Except(have)) await UserStore.CheckPersonAsync(tx.Connection!, tx, id, field, label, errors);
+                }
                 else
                 {
                     add = Numbers(node?["add"], label, field, errors);
                     remove = Numbers(node?["remove"], label, field, errors);
-                    foreach (var id in await AttachmentStore.MissingAsync(tx.Connection!, tx, add.Except(have).ToList()))
-                        errors.Add(new(field, $"附件 {id} 不存在"));
+                    foreach (var id in await AttachmentStore.UnusableAsync(tx.Connection!, tx, access, add.Except(have).ToList()))
+                        errors.Add(new(field, $"附件 {id} 不存在或没有权限"));
                 }
                 var both = add.Intersect(remove).ToList();
                 add = add.Except(both).Where(id => !have.Contains(id)).ToList();
@@ -190,7 +211,7 @@ public sealed partial class ItemStore(Db db)
             if (AttributeSchema.IsEmpty(node))
             {
                 if (now is null) continue;
-                if (key == "name") { errors.Add(new(field, "「名称」不能清空")); continue; }
+                if (key is "name" or "owner") { errors.Add(new(field, $"「{label}」不能清空")); continue; }
                 changes[key] = null;
             }
             else
@@ -199,11 +220,40 @@ public sealed partial class ItemStore(Db db)
                 var value = AttributeSchema.ConvertValue(def, node!, label, out var error);
                 if (error is not null) { errors.Add(new(field, error)); continue; }
                 if (now is not null && now.ToJsonString() == value!.ToJsonString()) continue;
+                if ((string)def["type"]! == "user")
+                {
+                    var before = errors.Count;
+                    await UserStore.CheckPersonAsync(tx.Connection!, tx, (long)value!, field, label, errors);
+                    if (errors.Count > before) continue;
+                }
                 changes[key] = value;
             }
             defs[key] = def.DeepClone();
         }
         return (changes, defs);
+    }
+
+    /// <summary>
+    /// 同一个人不同时是所有者和负责人（契约 D26、U7）：新增的负责人里去掉所有者；转交给现有负责人时，把他从负责人中移除。
+    /// </summary>
+    static JsonObject WithoutOwnerInMembers(JsonObject input, IReadOnlyDictionary<string, JsonNode> current)
+    {
+        if (!input.ContainsKey("owner") && !input.ContainsKey("members")) return input;
+        var node = AttributeSchema.IsEmpty(input["owner"]) ? current.GetValueOrDefault("owner") : input["owner"];
+        if (node is not JsonValue v || !v.TryGetValue<long>(out var owner)) return input;
+        var result = input.DeepClone().AsObject();
+        var delta = result["members"];
+        if (delta is not null and not JsonObject) return result; // 格式错误，后面会报
+        static bool Is(JsonNode? x, long id) => x is JsonValue n && n.GetValueKind() == JsonValueKind.Number && n.TryGetValue<long>(out var i) && i == id;
+        if (delta?["add"] is JsonArray add)
+            foreach (var x in add.Where(x => Is(x, owner)).ToList()) add.Remove(x);
+        if (Ids(current.GetValueOrDefault("members")).Contains(owner))
+        {
+            if (delta is null) result["members"] = delta = new JsonObject();
+            if (delta["remove"] is null) delta["remove"] = new JsonArray();
+            if (delta["remove"] is JsonArray remove && !remove.Any(x => Is(x, owner))) remove.Add(owner);
+        }
+        return result;
     }
 
     static JsonArray Array(IEnumerable<long> ids) => new(ids.Select(id => (JsonNode?)id).ToArray());
@@ -250,7 +300,7 @@ public sealed partial class ItemStore(Db db)
         foreach (var x in arr)
         {
             if (x?.GetValueKind() == JsonValueKind.Number && x.AsValue().TryGetValue<long>(out var id) && id > 0) list.Add(id);
-            else errors.Add(new(field, $"「{label}」的 add / remove 必须是附件 id"));
+            else errors.Add(new(field, $"「{label}」的 add / remove 必须是 id"));
         }
         return list.Distinct().ToList();
     }
@@ -329,18 +379,21 @@ public sealed partial class ItemStore(Db db)
     }
 
     /// <summary>全部事件中的修改记录部分（契约 11.2）：位于游标 (时间, 来源, id) 之前的，按时间倒序。修改记录的来源为 1。</summary>
-    internal static Task<List<ChangeDto>> ChangesBeforeAsync(MySqlConnection conn, DateTime? t, int src, long id, int limit) =>
-        QueryChangesAsync(conn,
+    internal static Task<List<ChangeDto>> ChangesBeforeAsync(MySqlConnection conn, Access access, DateTime? t, int src, long id, int limit)
+    {
+        var (visible, args) = access.ItemFilter("c.item_code");
+        return QueryChangesAsync(conn,
             $"""
             {ChangeColumns}
-            WHERE @t IS NULL OR c.recorded_at < @t OR (c.recorded_at = @t AND (1 < @s OR (1 = @s AND c.id < @id)))
+            WHERE {visible} AND (@t IS NULL OR c.recorded_at < @t OR (c.recorded_at = @t AND (1 < @s OR (1 = @s AND c.id < @id))))
             ORDER BY c.recorded_at DESC, c.id DESC LIMIT @limit
             """,
-            ("@t", t), ("@s", src), ("@id", id), ("@limit", limit));
+            [("@t", t), ("@s", src), ("@id", id), ("@limit", limit), .. args]);
+    }
 
     /// <summary>
     /// 为全部事件中的修改记录附上旧值：取这些记录所属商品的全部修改记录按顺序推导，
-    /// 记下每条记录所改的单值属性在它之前的值和当时的定义。标签、附件记录的是增减，本身就看得出变化，不需要旧值。
+    /// 记下每条记录所改的单值属性在它之前的值和当时的定义。标签、附件、负责人记录的是增减，本身就看得出变化，不需要旧值。
     /// </summary>
     internal static async Task<List<ChangeDto>> WithPrevAsync(MySqlConnection conn, List<ChangeDto> page)
     {
@@ -359,7 +412,7 @@ public sealed partial class ItemStore(Db db)
             foreach (var (key, value) in c.Changes)
             {
                 var type = c.Defs[key]?["type"]?.GetValue<string>();
-                if (type is "tags" or "files") continue;
+                if (IsSetType(type)) continue;
                 if (state.TryGetValue(key, out var old))
                     prev[key] = new JsonObject { ["a"] = old.Def?.DeepClone(), ["v"] = old.Value.DeepClone() };
                 if (value is null) state.Remove(key);
@@ -385,15 +438,17 @@ public sealed partial class ItemStore(Db db)
         return list;
     }
 
-    public async Task<List<string>> SuggestAsync(string? q)
+    /// <summary>SN 提示：只含自己能看到的；editable = true 时只含能改的（绑定工单用，契约 G11）。</summary>
+    public async Task<List<string>> SuggestAsync(string? q, Me me, bool editable)
     {
         var list = new List<string>();
         await using var conn = await db.OpenAsync();
+        var (visible, args) = (await Access.LoadAsync(conn, me)).ItemFilter("create_key", editable);
         await using var cmd = conn.Sql(
-            """
-            SELECT create_key FROM item_change WHERE create_key LIKE CONCAT('%', @q, '%')
+            $"""
+            SELECT create_key FROM item_change WHERE create_key LIKE CONCAT('%', @q, '%') AND {visible}
             ORDER BY create_key LIKE CONCAT(@q, '%') DESC, create_key LIMIT 20
-            """, ("@q", EscapeLike(q?.Trim().ToUpperInvariant() ?? "")));
+            """, [("@q", EscapeLike(q?.Trim().ToUpperInvariant() ?? "")), .. args]);
         await using var r = await cmd.ExecuteReaderAsync();
         while (await r.ReadAsync()) list.Add(r.GetString(0));
         return list;
@@ -413,7 +468,11 @@ public sealed partial class ItemStore(Db db)
         public string LastUser = "";
         public int Count;
 
-        public List<int> Tags => Ids(Values.GetValueOrDefault("tags")?.Value).Select(id => (int)id).ToList();
+        public List<int> Tags => Set("tags");
+        public List<int> Members => Set("members");
+        public int? Owner => (int?)Values.GetValueOrDefault("owner")?.Value;
+
+        List<int> Set(string key) => Ids(Values.GetValueOrDefault(key)?.Value).Select(id => (int)id).ToList();
     }
 
     /// <summary>依次应用修改记录得到商品的当前状态（契约 7.1）。itemCode 为空时计算全部商品。</summary>
@@ -456,8 +515,9 @@ public sealed partial class ItemStore(Db db)
         return states.Values.ToList();
     }
 
-    /// <summary>每个标签当前被多少个商品使用。</summary>
-    internal static async Task<Dictionary<int, int>> TagCountsAsync(MySqlConnection conn) => Counts(await LoadStatesAsync(conn, null));
+    /// <summary>每个标签当前被多少个商品使用（只计能看到的商品）。</summary>
+    internal static async Task<Dictionary<int, int>> TagCountsAsync(MySqlConnection conn, Access access) =>
+        Counts((await LoadStatesAsync(conn, null)).Where(s => access.CanSeeItem(s.ItemCode)));
 
     static Dictionary<int, int> Counts(IEnumerable<State> states) =>
         states.SelectMany(s => s.Tags).GroupBy(id => id).ToDictionary(g => g.Key, g => g.Count());
@@ -468,37 +528,56 @@ public sealed partial class ItemStore(Db db)
             .Where(kv => (string?)c.Defs[kv.Key]?["type"] == "files" && kv.Value is JsonObject)
             .SelectMany(kv => Ids(kv.Value!["add"]).Concat(Ids(kv.Value!["remove"]))));
 
-    /// <summary>商品列表（契约 9.3）：q 匹配 SN 片段和所有属性当前值的显示文字（标签按当前名称）；可按标签 id 筛选。按最近修改倒序。</summary>
-    public async Task<ItemPage> ListAsync(string? q, string? tag)
+    /// <summary>修改记录中涉及的用户（所有者、负责人），用于显示名字。</summary>
+    internal static async Task<Dictionary<int, string>> PeopleAsync(MySqlConnection conn, IReadOnlyCollection<ChangeDto> changes)
+    {
+        var ids = changes.SelectMany(c => c.Changes.Concat(c.Prev?.Select(p => new KeyValuePair<string, JsonNode?>(p.Key, p.Value?["v"])) ?? [])
+            .Where(kv => kv.Key is "owner" or "members")
+            .SelectMany(kv => kv.Value switch
+            {
+                JsonObject d => Ids(d["add"]).Concat(Ids(d["remove"])),
+                JsonValue v when v.TryGetValue<long>(out var id) => [id],
+                _ => [],
+            })).Select(id => (int)id).ToHashSet();
+        return ids.Count == 0 ? [] : (await UserStore.NamesAsync(conn)).Where(kv => ids.Contains(kv.Key)).ToDictionary();
+    }
+
+    /// <summary>商品列表（契约 9.3）：只含自己能看到的；q 匹配 SN 片段和所有属性当前值的显示文字（标签、所有者、负责人按当前名称）；可按标签 id 筛选。按最近修改倒序。</summary>
+    public async Task<ItemPage> ListAsync(string? q, string? tag, Me me)
     {
         List<State> all;
         Dictionary<int, TagDto> tags;
+        Dictionary<int, string> names;
         await using (var conn = await db.OpenAsync())
         {
-            all = await LoadStatesAsync(conn, null);
+            var access = await Access.LoadAsync(conn, me);
+            all = (await LoadStatesAsync(conn, null)).Where(s => access.CanSeeItem(s.ItemCode)).ToList();
+            names = await UserStore.NamesAsync(conn);
             tags = await TagStore.LoadAsync(conn, null);
         }
 
         var keyword = q?.Trim();
         IEnumerable<State> rows = all;
         if (!string.IsNullOrEmpty(keyword))
-            rows = rows.Where(x => SearchText(x, tags).Contains(keyword, StringComparison.CurrentCultureIgnoreCase));
+            rows = rows.Where(x => SearchText(x, tags, names).Contains(keyword, StringComparison.CurrentCultureIgnoreCase));
         if (!string.IsNullOrWhiteSpace(tag))
             rows = int.TryParse(tag.Trim(), out var tagId) ? rows.Where(x => x.Tags.Contains(tagId)) : [];
 
+        PersonDto Person(int id) => new(id, names.GetValueOrDefault(id) ?? "");
         var list = rows.OrderByDescending(x => x.LastAt, StringComparer.Ordinal).ToList();
         return new(list.Take(MaxRows).Select(x => new ItemRow(x.ItemCode, x.CreatedAt, TextOf(x, "name"),
-            x.Tags, x.LastAt, x.LastUser, x.Count)).ToList(), list.Count, TagStore.WithCounts(tags, Counts(all)));
+            x.Tags, x.Owner is { } o ? Person(o) : null, x.Members.Select(Person).ToList(), x.LastAt, x.LastUser, x.Count)).ToList(), list.Count, TagStore.WithCounts(tags, Counts(all)));
     }
 
     static string? TextOf(State s, string key) =>
         s.Values.TryGetValue(key, out var c) ? DisplayText(c.Definition, c.Value) : null;
 
-    static string SearchText(State s, IReadOnlyDictionary<int, TagDto> tags) =>
+    static string SearchText(State s, IReadOnlyDictionary<int, TagDto> tags, IReadOnlyDictionary<int, string> names) =>
         string.Join("\n", s.Values
-            .Where(kv => !IsSet(kv.Value.Definition))
+            .Where(kv => kv.Key != "owner" && !IsSet(kv.Value.Definition))
             .Select(kv => DisplayText(kv.Value.Definition, kv.Value.Value))
             .Concat(s.Tags.Select(id => tags.GetValueOrDefault(id)?.Name ?? ""))
+            .Concat(s.Members.Append(s.Owner ?? 0).Select(id => names.GetValueOrDefault(id) ?? ""))
             .Prepend(s.ItemCode));
 
     static string ValueText(JsonNode v) => v.GetValueKind() switch

@@ -3,7 +3,8 @@
 // 页面框架（index.html）：每次先向服务端确认（network-first，4 秒超时），拿不到才用上次缓存的——服务端一更新，下次打开就是新版本。
 // 带版本号的文件（app.js?v=…、app.css?v=…）：地址变了就是新文件，直接用缓存；旧版本的文件在新版本启用后清掉。
 // 其余静态文件（图标、manifest）：先用缓存，同时后台更新。
-// 附件：内容不会变，直接用缓存。
+// 附件：每次先向服务端确认（要检查权限；没变化时服务端返回 304，不重新下载），断网时用缓存。
+// 服务端说没有权限或不存在（401、403、404）时，删掉对应的缓存。
 // 其他数据接口（GET /api/…）：先走网络，成功就存一份；断网时返回上次存的那份（响应头 X-From-Cache: 1）。
 // 写操作（POST / PUT）不经过缓存。退出登录时页面会清空数据缓存（patina-api）。
 
@@ -37,6 +38,12 @@ async function put(cacheName, req, res) {
   await c.put(req, res);
 }
 
+// 用网络的结果更新缓存：成功就存，没有权限或不存在就删
+async function sync(cacheName, req, res) {
+  if ([401, 403, 404].includes(res.status)) await (await caches.open(cacheName)).delete(req);
+  else await put(cacheName, req, res);
+}
+
 async function fromCache(cacheName, req, opts) {
   const c = await caches.open(cacheName);
   return c.match(req, opts);
@@ -51,8 +58,8 @@ self.addEventListener('fetch', (ev) => {
   if (!url.pathname.startsWith(scope.pathname)) return;
   const rel = url.pathname.slice(scope.pathname.length);
 
-  // 页面框架
-  if (req.mode === 'navigate' || rel === '' || rel === 'index.html') {
+  // 页面框架（在新窗口打开的附件也是 navigate，不能当成页面框架存起来）
+  if ((req.mode === 'navigate' && !rel.startsWith('api/')) || rel === '' || rel === 'index.html') {
     ev.respondWith((async () => {
       const key = new Request(scope.href);
       try {
@@ -66,14 +73,19 @@ self.addEventListener('fetch', (ev) => {
     return;
   }
 
-  // 附件：不变的内容
+  // 附件
   if (rel.startsWith('api/attachments/')) {
     ev.respondWith((async () => {
-      const hit = await fromCache(FILES, req);
-      if (hit) return hit;
-      const res = await fetch(req);
-      ev.waitUntil(put(FILES, req, res.clone()));
-      return res;
+      const key = url.href;
+      try {
+        const res = await fetch(key, { cache: 'no-cache', credentials: 'same-origin' });
+        ev.waitUntil(sync(FILES, key, res.clone()));
+        return res;
+      } catch (err) {
+        const hit = await fromCache(FILES, key);
+        if (hit) return hit;
+        throw err;
+      }
     })());
     return;
   }
@@ -83,7 +95,7 @@ self.addEventListener('fetch', (ev) => {
     ev.respondWith((async () => {
       try {
         const res = await fetch(req);
-        if (res.ok) ev.waitUntil(put(API, req, res.clone()));
+        ev.waitUntil(sync(API, req, res.clone()));
         return res;
       } catch (err) {
         const hit = await fromCache(API, req);

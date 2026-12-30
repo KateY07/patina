@@ -22,7 +22,10 @@ public sealed class ValidationException(IReadOnlyList<FieldError> errors) : Exce
 /// <summary>属性的定义与取值（契约 6.2、6.3）。</summary>
 public static partial class AttributeSchema
 {
-    public static readonly string[] Types = ["text", "textarea", "integer", "number", "boolean", "date", "datetime", "select", "tags", "files"];
+    public static readonly string[] Types = ["text", "textarea", "integer", "number", "boolean", "date", "datetime", "select", "tags", "files", "user", "users"];
+
+    /// <summary>只用于基本属性、不能新建的类型。</summary>
+    public static bool IsBuiltInType(string? type) => type is "tags" or "files" or "user" or "users";
 
     static readonly HashSet<string> Reserved = ["time", "user", "user_id", "note", "item_code", "type"];
 
@@ -185,6 +188,10 @@ public static partial class AttributeSchema
                 if (s is null || !TryParseUtc(s, out var t)) { error = $"「{label}」必须是 ISO 8601 时间"; return null; }
                 return FormatUtc(t);
             }
+            case "user":
+                if (kind != JsonValueKind.Number || !node.AsValue().TryGetValue<long>(out var uid))
+                { error = $"「{label}」必须是用户 id"; return null; }
+                return uid;
             case "select":
             {
                 var s = kind == JsonValueKind.String ? node.GetValue<string>() : null;

@@ -29,7 +29,7 @@ public sealed class AttributeStore(Db db)
         string key;
         do key = $"attr_{n++}"; while (current.Any(a => a.Key == key));
 
-        if (input.Type is "tags" or "files") throw new ValidationException("label", "标签、附件类型只用于基本属性");
+        if (AttributeSchema.IsBuiltInType(input.Type)) throw new ValidationException("label", "标签、附件、用户类型只用于基本属性");
         var def = new JsonObject { ["key"] = key, ["label"] = label, ["type"] = input.Type };
         if (input.Settings is not null)
             foreach (var (k, v) in input.Settings)
@@ -109,8 +109,8 @@ public sealed class AttributeStore(Db db)
                 if (old.IsSystem && input[i].IsActive == false)
                     errors.Add(new($"attributes[{i}]", $"「{old.Definition["label"]}」是基本属性，不能停用"));
             }
-            else if ((string)def["type"]! is "tags" or "files")
-                errors.Add(new($"attributes[{i}]", "标签、附件类型只用于基本属性"));
+            else if (AttributeSchema.IsBuiltInType((string)def["type"]!))
+                errors.Add(new($"attributes[{i}]", "标签、附件、用户类型只用于基本属性"));
         }
         foreach (var dup in normalized.Select(d => (string)d!["label"]!).GroupBy(l => l).Where(g => g.Count() > 1))
             errors.Add(new("attributes", $"属性名称「{dup.Key}」重复"));

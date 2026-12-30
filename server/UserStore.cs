@@ -19,7 +19,7 @@ public sealed record UserDto(
     int Id, string Username, string DisplayName, string Role, bool IsActive, int OpenWorkOrders,
     string CreatedAt, string UpdatedAt, string? UpdatedBy);
 
-/// <summary>可指派为工单责任人的用户。</summary>
+/// <summary>可以做所有者、负责人的用户。</summary>
 public sealed record AssigneeDto(int Id, string Username, string DisplayName);
 
 public sealed record CreateUserInput(string? Username, string? DisplayName, string? Role, string? Password);
@@ -68,7 +68,7 @@ public sealed partial class UserStore(Db db)
     public async Task<List<UserDto>> ListAsync()
     {
         await using var conn = await db.OpenAsync();
-        // 处理中的工单数：按每个工单最近一次设置的责任人统计
+        // 处理中的工单数：按每个工单当前的所有者统计
         var open = new Dictionary<int, int>();
         await using (var cmd = conn.Sql(
             """
@@ -103,7 +103,7 @@ public sealed partial class UserStore(Db db)
         return list;
     }
 
-    /// <summary>可指派为工单责任人：启用的管理员和用户。</summary>
+    /// <summary>可以做所有者、负责人的：启用的管理员和用户。</summary>
     public async Task<List<AssigneeDto>> AssigneesAsync()
     {
         await using var conn = await db.OpenAsync();
@@ -116,12 +116,22 @@ public sealed partial class UserStore(Db db)
         return list;
     }
 
-    /// <summary>工单责任人校验：必须是启用的管理员或用户（契约 W9）。</summary>
-    public static async Task CheckAssigneeAsync(MySqlConnection conn, MySqlTransaction? tx, int id, List<FieldError> errors)
+    /// <summary>所有者、负责人校验：必须是启用的管理员或用户（契约 D26）。what 为"所有者"或"负责人"。</summary>
+    public static async Task CheckPersonAsync(MySqlConnection conn, MySqlTransaction? tx, long id, string field, string what, List<FieldError> errors)
     {
         var u = id == SystemUserId ? null : await FindAsync(conn, tx, "id = @v", id);
-        if (u is null || !u.IsActive) errors.Add(new("assignee_id", "责任人不存在或已停用"));
-        else if (u.Role == Roles.Reviewer) errors.Add(new("assignee_id", "审阅者不能做责任人"));
+        if (u is null || !u.IsActive) errors.Add(new(field, $"{what}不存在或已停用"));
+        else if (u.Role == Roles.Reviewer) errors.Add(new(field, $"审阅者不能做{what}"));
+    }
+
+    /// <summary>全部用户的显示名（含已停用的）。</summary>
+    internal static async Task<Dictionary<int, string>> NamesAsync(MySqlConnection conn)
+    {
+        var map = new Dictionary<int, string>();
+        await using var cmd = conn.Sql("SELECT id, display_name FROM app_user");
+        await using var r = await cmd.ExecuteReaderAsync();
+        while (await r.ReadAsync()) map[r.GetInt32(0)] = r.GetString(1);
+        return map;
     }
 
     public async Task<UserDto> CreateAsync(CreateUserInput input, int actorId)

@@ -4,7 +4,7 @@ using MySqlConnector;
 
 namespace Tldb;
 
-/// <summary>标签字典中的一个标签（契约 5.3）。UseCount 为当前带有这个标签的商品数。</summary>
+/// <summary>标签字典中的一个标签（契约 5.3）。UseCount 为当前带有这个标签、且自己能看到的商品数。</summary>
 public sealed record TagDto(
     int Id, string Name, string? Group, string? Color, string? Description, string? Remark, bool IsActive,
     int UseCount, string UpdatedAt, string UpdatedBy);
@@ -17,15 +17,15 @@ public sealed partial class TagStore(Db db)
     [GeneratedRegex("^#[0-9a-f]{6}$")]
     private static partial Regex ColorRegex();
 
-    public async Task<List<TagDto>> ListAsync()
+    public async Task<List<TagDto>> ListAsync(Me me)
     {
         await using var conn = await db.OpenAsync();
-        return await ListAsync(conn);
+        return await ListAsync(conn, await Access.LoadAsync(conn, me));
     }
 
     /// <summary>全部标签，按组别、名称排序，带使用次数。</summary>
-    internal static async Task<List<TagDto>> ListAsync(MySqlConnection conn) =>
-        WithCounts(await LoadAsync(conn, null), await ItemStore.TagCountsAsync(conn));
+    internal static async Task<List<TagDto>> ListAsync(MySqlConnection conn, Access access) =>
+        WithCounts(await LoadAsync(conn, null), await ItemStore.TagCountsAsync(conn, access));
 
     /// <summary>标签按组别排序（组别按最早建的标签先后，未分组的在后），组内按 id；填入使用次数。</summary>
     internal static List<TagDto> WithCounts(Dictionary<int, TagDto> tags, Dictionary<int, int> counts)
@@ -56,8 +56,9 @@ public sealed partial class TagStore(Db db)
         return map;
     }
 
-    public async Task<TagDto> CreateAsync(TagInput input, int userId)
+    public async Task<TagDto> CreateAsync(TagInput input, Me me)
     {
+        var userId = me.Id;
         var (name, group, color, description, remark) = Validate(input);
         await using var conn = await db.OpenAsync();
         try
@@ -71,7 +72,7 @@ public sealed partial class TagStore(Db db)
                 ("@name", name), ("@group", group), ("@color", color), ("@desc", description), ("@remark", remark),
                 ("@active", input.IsActive ?? true), ("@user", userId));
             var id = Convert.ToInt32(await cmd.ExecuteScalarAsync());
-            return (await ListAsync(conn)).First(t => t.Id == id);
+            return (await ListAsync(conn, await Access.LoadAsync(conn, me))).First(t => t.Id == id);
         }
         catch (MySqlException ex) when (ex.IsDuplicateKey("uk_tag_name"))
         {
@@ -79,8 +80,9 @@ public sealed partial class TagStore(Db db)
         }
     }
 
-    public async Task<TagDto> UpdateAsync(int id, TagInput input, int userId)
+    public async Task<TagDto> UpdateAsync(int id, TagInput input, Me me)
     {
+        var userId = me.Id;
         var (name, group, color, description, remark) = Validate(input);
         await using var conn = await db.OpenAsync();
         try
@@ -94,7 +96,7 @@ public sealed partial class TagStore(Db db)
                 ("@name", name), ("@group", group), ("@color", color), ("@desc", description), ("@remark", remark),
                 ("@active", input.IsActive ?? true), ("@user", userId), ("@id", id)).ExecuteNonQueryAsync();
             if (n == 0 && !(await LoadAsync(conn, null)).ContainsKey(id)) throw new ApiException(404, "标签不存在");
-            return (await ListAsync(conn)).First(t => t.Id == id);
+            return (await ListAsync(conn, await Access.LoadAsync(conn, me))).First(t => t.Id == id);
         }
         catch (MySqlException ex) when (ex.IsDuplicateKey("uk_tag_name"))
         {

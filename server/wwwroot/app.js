@@ -4,8 +4,11 @@
 
 const ATTR_TYPES = {
   text: '单行文本', textarea: '多行文本', integer: '整数', number: '数字',
-  boolean: '是/否', date: '日期', datetime: '日期时间', select: '下拉选项', tags: '标签', files: '附件',
+  boolean: '是/否', date: '日期', datetime: '日期时间', select: '下拉选项', tags: '标签', files: '附件', user: '用户', users: '用户（多个）',
 };
+// 只用于基本属性、不能新建的类型；集合类型在修改记录中写增减
+const BUILTIN_TYPES = ['tags', 'files', 'user', 'users'];
+const isSetType = (t) => t === 'tags' || t === 'files' || t === 'users';
 
 // 标签颜色（契约 5.3）：预设色板，也可以自选
 const TAG_COLORS = ['#d93025', '#e37400', '#b08800', '#188038', '#0f8b8d', '#1e6fd9', '#7c3aed', '#c2185b', '#6b7280'];
@@ -19,13 +22,14 @@ const SN_RE = /^[A-Z0-9][A-Z0-9._\/-]{0,63}$/;
 // 工单严重程度（契约 5.5），按严重程度升序
 const SEVERITY = { normal: '一般', urgent: '紧急', critical: '特急' };
 
-// 角色（契约 D25）：审阅者只读；用户管理和商品属性只有系统管理员能改
+// 角色（契约 D25）：用户只能看到跟自己有关的商品和工单；审阅者只读；用户管理和商品属性只有系统管理员能改
 const ROLES = { admin: '系统管理员', user: '用户', reviewer: '审阅者' };
 
-// tags：标签字典；files：已知附件的元数据（按 id）
-const state = { me: null, attributes: [], attrMap: {}, tags: [], tagMap: {}, files: {}, assignees: [] };
+// tags：标签字典；files：已知附件的元数据（按 id）；people：已知用户的名字（按 id）
+const state = { me: null, attributes: [], attrMap: {}, tags: [], tagMap: {}, files: {}, assignees: [], people: {} };
 const canWrite = () => state.me?.role === 'admin' || state.me?.role === 'user';
 const isAdmin = () => state.me?.role === 'admin';
+const seesAll = () => state.me?.role !== 'user';
 const roleBadge = (r) => `<span class="role role-${esc(r)}">${esc(ROLES[r] ?? r)}</span>`;
 const READONLY_NOTE = '<div class="readonly-note">你是审阅者：可以查看全部内容，不能修改。</div>';
 
@@ -191,7 +195,11 @@ async function api(method, path, body) {
           const hash = location.hash || '#/';
           pending.then(async (r) => {
             checkVersion(r);
-            if (r.ok) { fresh.set(url, { data: await readBody(r), at: Date.now() }); rerenderSoon(hash); }
+            if (r.ok) fresh.set(url, { data: await readBody(r), at: Date.now() });
+            // 已无权限或登录失效：删掉缓存再重新渲染，不继续显示旧内容（契约 P8）
+            else if ([401, 403, 404].includes(r.status)) await (await caches.open('patina-api')).delete(new URL(url, location.href).href);
+            else return;
+            rerenderSoon(hash);
           }).catch(() => {}).finally(() => { net.stale = false; netShow(); });
           return old;
         }
@@ -213,7 +221,7 @@ async function api(method, path, body) {
     showLogin();
     throw new ApiError(401, { message: '登录已失效，请重新登录' });
   }
-  if (res.status === 403) throw new ApiError(403, { message: '没有权限：审阅者只能查看，用户管理和商品属性只有系统管理员能改' });
+  if (res.status === 403) throw new ApiError(403, data?.message ? data : { message: '没有权限：审阅者只能查看，用户管理和商品属性只有系统管理员能改' });
   if (!res.ok) throw new ApiError(res.status, data);
   return data;
 }
@@ -261,9 +269,38 @@ function setTags(list) {
 }
 async function loadTags() { setTags(await api('GET', '/tags')); }
 function addFiles(map) { Object.assign(state.files, map ?? {}); }
-async function loadAssignees() { state.assignees = await api('GET', '/assignees'); }
+async function loadAssignees() {
+  state.assignees = await api('GET', '/assignees');
+  for (const u of state.assignees) state.people[u.id] = u.display_name;
+}
+function addPeople(map) { Object.assign(state.people, map ?? {}); }
+const personName = (id) => state.people[id] ?? `用户 ${id}`;
+const namesHtml = (list) => list.map((p) => `<span class="person">${esc(p.name)}</span>`).join('');
 
-// 责任人下拉：启用的管理员和用户；当前责任人已停用时也列出（标注）
+// 负责人编辑器：当前负责人（可移除）+ 下拉添加。el._people 为用户 id 列表；ownerSelect 为所有者下拉（同一个人不同时是两者）
+function mountPeopleEditor(el, ids, ownerSelect) {
+  el._people = [...(ids ?? [])];
+  const hint = document.createElement('div');
+  hint.className = 'help';
+  ownerSelect.after(hint);
+  const render = () => {
+    const owner = Number(ownerSelect.value);
+    el._people = el._people.filter((id) => id !== owner);
+    const avail = state.assignees.filter((u) => u.id !== owner && !el._people.includes(u.id));
+    el.innerHTML = `
+      <div class="marks">${el._people.map((id) => `<span class="mark">${esc(personName(id))}<button type="button" data-rm="${id}" title="移除">×</button></span>`).join('') || '<span class="muted">没有负责人</span>'}</div>
+      ${avail.length ? `<select class="people-add" aria-label="添加负责人"><option value="">＋ 添加负责人</option>${avail.map((u) => `<option value="${u.id}">${esc(u.display_name)}${u.id === state.me.id ? '（我）' : ''}</option>`).join('')}</select>` : ''}`;
+    $$('[data-rm]', el).forEach((b) => { b.onclick = () => { el._people = el._people.filter((x) => x !== Number(b.dataset.rm)); render(); }; });
+    const add = $('.people-add', el);
+    if (add) add.onchange = () => { if (add.value) { el._people.push(Number(add.value)); render(); } };
+    hint.textContent = seesAll() || owner === state.me.id || el._people.includes(state.me.id) ? ''
+      : '保存后你就不再负责它，可能看不到了。要继续处理，请把自己加为负责人';
+  };
+  ownerSelect.addEventListener('change', render);
+  render();
+}
+
+// 所有者下拉：启用的管理员和用户；当前所有者已停用时也列出（标注）
 function assigneeOptions(selected, current = null) {
   const list = [...state.assignees];
   if (current && !list.some((u) => u.id === current.id)) list.push({ ...current, gone: true });
@@ -374,6 +411,8 @@ function fmtValue(a, v) {
   switch (a.type) {
     case 'tags': return tagsHtml(v);
     case 'files': return filesHtml(v);
+    case 'user': return esc(personName(v));
+    case 'users': return namesHtml(v.map((id) => ({ name: personName(id) })));
     case 'boolean': return v ? '是' : '否';
     case 'datetime': return esc(fmtLocal(v));
     case 'number': {
@@ -410,8 +449,8 @@ function deriveState(changes) {
     for (const [k, v] of Object.entries(c.changes)) {
       const a = c.defs[k] ?? { key: k, label: k, type: 'text' };
       prev[k] = cur[k];
-      if (a.type === 'tags' || a.type === 'files') {
-        // 标签、附件是集合（契约 6.3、6.4），记录中为 id 的增减
+      if (isSetType(a.type)) {
+        // 标签、附件、负责人是集合（契约 6.3、6.4），记录中为 id 的增减
         const t = (cur[k]?.v ?? []).filter((x) => !(v?.remove ?? []).includes(x));
         for (const x of v?.add ?? []) if (!t.includes(x)) t.push(x);
         if (t.length) cur[k] = { a, v: t, c }; else delete cur[k];
@@ -426,6 +465,8 @@ function deriveState(changes) {
   return { cur, prevById, last: changes[0] ?? null };
 }
 
+const membersMarks = (add, remove) => add.map((n) => `<span class="mark add">+${esc(n)}</span>`).join('') + remove.map((n) => `<span class="mark rm">−${esc(n)}</span>`).join('');
+
 // 事件之一：修改记录的一行。时间、改了什么（旧 → 新）、说明、谁
 function changeRow(c, prev, withSn) {
   const parts = Object.entries(c.changes).sort(([a], [b]) => byDictionary(a, b)).map(([k, v]) => {
@@ -434,6 +475,9 @@ function changeRow(c, prev, withSn) {
       // 历史中的标签按这条记录保存时的快照显示（契约 4.2）
       const name = (id) => esc(a.tags?.[id]?.name ?? state.tagMap[id]?.name ?? `#${id}`);
       return `<span class="chg"><span class="k">${esc(a.label)}</span>${(v?.add ?? []).map((id) => `<span class="mark add">+${name(id)}</span>`).join('')}${(v?.remove ?? []).map((id) => `<span class="mark rm">−${name(id)}</span>`).join('')}</span>`;
+    }
+    if (a.type === 'users') {
+      return `<span class="chg"><span class="k">${esc(a.label)}</span>${membersMarks((v?.add ?? []).map(personName), (v?.remove ?? []).map(personName))}</span>`;
     }
     if (a.type === 'files') {
       const link = (id, cls, sign) => `<a class="mark ${cls}" href="${fileUrl(id)}" target="_blank" rel="noopener">${sign}${esc(fileName(id))}</a>`;
@@ -460,9 +504,16 @@ function woChanges(e) {
   if (e.title) parts.push(chg('标题', o.title ? esc(o.title) : '', esc(e.title)));
   if (e.severity) parts.push(chg('严重程度', o.severity ? esc(SEVERITY[o.severity] ?? o.severity) : '', sevBadge(e.severity)));
   if (e.deadline) parts.push(chg('截止', o.deadline ? esc(fmtDate(o.deadline)) : '', esc(fmtDate(e.deadline))));
-  if (e.assignee_name) parts.push(chg('责任人', o.assignee_name ? esc(o.assignee_name) : '', esc(e.assignee_name)));
+  if (e.assignee_name) parts.push(chg('所有者', o.assignee_name ? esc(o.assignee_name) : '', esc(e.assignee_name)));
+  if (e.members) parts.push(chg('负责人', '', membersMarks(e.members.add.map((p) => p.name), e.members.remove.map((p) => p.name))));
   return parts;
 }
+
+// 创建工单事件里的所有者、负责人
+const createPeople = (e) => [
+  ...(e.assignee_name ? [`所有者 ${esc(e.assignee_name)}`] : []),
+  ...(e.members?.add.length ? [`负责人 ${esc(e.members.add.map((p) => p.name).join('、'))}`] : []),
+];
 
 // 事件之二：工单事件的一行。点击打开工单预览
 function woEventRow(e, withSn) {
@@ -470,7 +521,7 @@ function woEventRow(e, withSn) {
   if (e.action === 'create') {
     parts.push(`创建「${esc(e.title)}」`, sevBadge(e.severity));
     if (e.deadline) parts.push(`截止 ${esc(fmtDate(e.deadline))}`);
-    if (e.assignee_name) parts.push(`责任人 ${esc(e.assignee_name)}`);
+    parts.push(...createPeople(e));
   } else {
     parts.push(`「${esc(e.wo_title)}」${e.action === 'close' ? '关闭' : '更新'}`);
     const chg = woChanges(e);
@@ -592,8 +643,8 @@ async function renderItems() {
     <div class="notice" id="i-new" hidden></div>
     <div class="panel table-wrap">
       <table class="items item-table">
-        <thead><tr><th>SN</th><th>名称</th><th>标签</th><th>最近修改</th><th class="num">次数</th></tr></thead>
-        <tbody id="i-body"><tr><td colspan="5" class="loading">加载中…</td></tr></tbody>
+        <thead><tr><th>SN</th><th>名称</th><th>标签</th><th>所有者</th><th>最近修改</th><th class="num">次数</th></tr></thead>
+        <tbody id="i-body"><tr><td colspan="6" class="loading">加载中…</td></tr></tbody>
       </table>
     </div>`;
 
@@ -613,7 +664,7 @@ async function renderItems() {
       const box = $('#i-new');
       box.hidden = !(code && SN_RE.test(code) && !page.items.some((i) => i.item_code === code));
       if (!box.hidden) {
-        box.innerHTML = `没有 SN 为 <b class="mono">${esc(code)}</b> 的商品。
+        box.innerHTML = `没有找到 SN 为 <b class="mono">${esc(code)}</b> 的商品${seesAll() ? '' : '，或没有权限查看'}。
           <a class="button primary small" href="#/new/${encodeURIComponent(code)}">新建商品 ${esc(code)}</a>`;
       }
 
@@ -622,12 +673,13 @@ async function renderItems() {
           <td class="sn">${esc(i.item_code)}</td>
           <td class="info">${i.name ? `<b>${esc(i.name)}</b>` : ''}</td>
           <td class="marks">${tagsHtml(i.tags)}</td>
+          <td class="c-owner"${i.members.length ? ` title="负责人 ${esc(i.members.map((p) => p.name).join('、'))}"` : ''}>${esc(i.owner?.name ?? '—')}${i.members.length ? ` <span class="faint">+${i.members.length}</span>` : ''}</td>
           <td class="muted last">${esc(fmtShort(i.last_at))} · ${esc(i.last_user)}</td>
           <td class="num c-num">${i.change_count}</td>
         </tr>`).join('')
-        || `<tr><td colspan="5" class="empty">${Object.values(f).some(Boolean) ? '没有符合条件的商品' : '还没有商品。点右上角「新建商品」，或在顶部扫码。'}</td></tr>`;
+        || `<tr><td colspan="6" class="empty">${Object.values(f).some(Boolean) ? '没有符合条件的商品' : seesAll() ? '还没有商品。点右上角「新建商品」，或在顶部扫码。' : '还没有跟你有关的商品。你建的，以及把你设为所有者或负责人的，会显示在这里。点右上角「新建商品」，或在顶部扫码。'}</td></tr>`;
     } catch (err) {
-      body.innerHTML = `<tr><td colspan="5"><div class="error-box">${esc(err.message)}</div></td></tr>`;
+      body.innerHTML = `<tr><td colspan="6"><div class="error-box">${esc(err.message)}</div></td></tr>`;
     }
   };
 
@@ -648,6 +700,8 @@ function attrInput(a, value) {
   const name = esc(a.key);
   const v = value ?? '';
   switch (a.type) {
+    case 'user':
+      return `<select name="${name}">${assigneeOptions(v || state.me.id, v ? { id: v, display_name: personName(v) } : null)}</select>`;
     case 'text':
       return `<input name="${name}" maxlength="${a.max_length}" value="${esc(v)}">`;
     case 'textarea':
@@ -736,9 +790,10 @@ function attrFieldsHtml(attrs, cur, draft) {
     const wide = a.type === 'textarea' || a.type === 'tags' || a.type === 'files';
     return `${groupTitle(attrs, i, a)}
       <div class="field${wide ? ' wide' : ''}">
-        <label>${esc(a.label)}${a.key === 'name' ? '<span class="req">*</span>' : ''}${a.is_inactive ? ' <span class="muted">（已停用）</span>' : ''}</label>
+        <label>${esc(a.label)}${a.key === 'name' || a.key === 'owner' ? '<span class="req">*</span>' : ''}${a.is_inactive ? ' <span class="muted">（已停用）</span>' : ''}</label>
         ${a.type === 'tags' ? `<div class="tag-editor" data-key="${esc(a.key)}"></div>`
-          : a.type === 'files' ? `<div class="file-editor" data-key="${esc(a.key)}"></div>` : attrInput(a, value)}
+          : a.type === 'files' ? `<div class="file-editor" data-key="${esc(a.key)}"></div>`
+            : a.type === 'users' ? `<div class="people-editor" data-key="${esc(a.key)}"></div>` : attrInput(a, value)}
         ${a.help ? `<div class="help">${esc(a.help)}</div>` : ''}
         <div class="err" data-err="changes.${esc(a.key)}"></div>
       </div>`;
@@ -755,15 +810,18 @@ function bindTagEditors(root, attrs, cur, draft) {
   for (const a of attrs.filter((x) => x.type === 'files')) {
     mountFileEditor($(`.file-editor[data-key="${CSS.escape(a.key)}"]`, root), valueOf(a), a.is_inactive);
   }
+  for (const a of attrs.filter((x) => x.type === 'users')) {
+    mountPeopleEditor($(`.people-editor[data-key="${CSS.escape(a.key)}"]`, root), valueOf(a), $('select[name=owner]', root));
+  }
 }
 
-// 读出表单中每个属性的值：空为 null；标签、附件为数组
+// 读出表单中每个属性的值：空为 null；标签、附件、负责人为数组
 function readValues(form, attrs) {
   const out = {};
   for (const a of attrs) {
-    if (a.type === 'tags' || a.type === 'files') {
-      const el = $(`.${a.type === 'tags' ? 'tag' : 'file'}-editor[data-key="${CSS.escape(a.key)}"]`, form);
-      if (el) out[a.key] = [...(a.type === 'tags' ? el._tags : el._files)];
+    if (isSetType(a.type)) {
+      const el = $(`.${{ tags: 'tag', files: 'file', users: 'people' }[a.type]}-editor[data-key="${CSS.escape(a.key)}"]`, form);
+      if (el) out[a.key] = [...{ tags: el._tags, files: el._files, users: el._people }[a.type]];
       continue;
     }
     const input = form.elements.namedItem(a.key);
@@ -771,7 +829,7 @@ function readValues(form, attrs) {
     const raw = input.value.trim();
     if (raw === '') { out[a.key] = null; continue; }
     switch (a.type) {
-      case 'integer': case 'number': out[a.key] = Number(raw); break;
+      case 'integer': case 'number': case 'user': out[a.key] = Number(raw); break;
       case 'boolean': out[a.key] = raw === 'true'; break;
       case 'datetime': out[a.key] = new Date(raw).toISOString(); break;
       default: out[a.key] = raw;
@@ -780,14 +838,14 @@ function readValues(form, attrs) {
   return out;
 }
 
-// 与当前状态比较，只留下改动的项；标签、附件按集合比较，转成 {add, remove}
+// 与当前状态比较，只留下改动的项；标签、附件、负责人按集合比较，转成 {add, remove}
 function diffValues(cur, values, attrs) {
   const changes = {};
   for (const a of attrs) {
     if (!(a.key in values)) continue;
     const before = cur[a.key]?.v ?? null;
     const after = values[a.key];
-    if (a.type === 'tags' || a.type === 'files') {
+    if (isSetType(a.type)) {
       const b = before ?? [];
       const n = after ?? [];
       const add = n.filter((x) => !b.includes(x));
@@ -834,7 +892,7 @@ function bindNewAttr(form, rerender) {
 // ═════════════════════════ 新建商品 ═════════════════════════
 
 async function renderNewItem(code, draft = null) {
-  await Promise.all([loadAttributes(), loadTags()]);
+  await Promise.all([loadAttributes(), loadTags(), loadAssignees()]);
   const attrs = formAttrs({});
   const requestId = uuid();
   $('#app').innerHTML = `
@@ -885,14 +943,15 @@ async function renderNewItem(code, draft = null) {
       const res = await api('POST', '/items', {
         request_id: requestId, item_code: form.__sn.value, values, note: form.__note.value,
       });
-      toast(`已建档 ${res.item_code}`);
-      location.hash = itemHref(res.item_code);
+      const mine = seesAll() || values.owner === state.me.id || values.members?.includes(state.me.id);
+      toast(`已建档 ${res.item_code}${mine ? '' : `，已交给 ${personName(values.owner)}`}`);
+      location.hash = mine ? itemHref(res.item_code) : '#/';
     } catch (err) {
       if (err.status === 409) {
         const sn = form.__sn.value.trim().toUpperCase();
         err.errors = [{ field: 'item_code', message: `${err.message}。` }];
         showErrors(form, err);
-        $('[data-err=item_code]', form).innerHTML += ` <a href="${itemHref(sn)}">打开 ${esc(sn)}</a>`;
+        if (err.message.includes('已建档')) $('[data-err=item_code]', form).innerHTML += ` <a href="${itemHref(sn)}">打开 ${esc(sn)}</a>`;
       } else {
         showErrors(form, err);
       }
@@ -916,19 +975,25 @@ async function renderItem(rawCode) {
     $('#app').innerHTML = `
       <div class="page-head"><h1 class="item-title">${esc(code)}</h1></div>
       <div class="panel empty">
-        商品 <b class="mono">${esc(code)}</b> 还没有建档。
+        ${esc(err.message)}。
         <div style="margin-top:12px" class="w-only"><a class="button primary" href="#/new/${encodeURIComponent(code)}">新建这个商品</a></div>
       </div>`;
     return;
   }
-  itemView.data = data;
-  setTags(data.tags);
-  addFiles(data.attachments);
+  setItemData(data);
   showItem();
 }
 
+function setItemData(data) {
+  itemView.data = data;
+  setTags(data.tags);
+  addFiles(data.attachments);
+  addPeople(data.people);
+}
+
 function showItem(draft = null) {
-  const { item, changes, work_orders: orders, work_order_events: woEvents } = itemView.data;
+  const { item, changes, work_orders: orders, work_order_events: woEvents, can_edit: canEdit } = itemView.data;
+  if (!canEdit) itemView.editing = false;
   const s = deriveState(changes);
   // 事件 = 修改记录 + 所绑工单的工单事件，按时间倒序合并（契约 D23）
   const events = [
@@ -945,9 +1010,9 @@ function showItem(draft = null) {
         <h1${name ? '' : ' class="item-title"'}>${esc(name ?? item.item_code)}</h1>
         <div class="meta"><span class="mono">${esc(item.item_code)}</span> · 建档于 ${esc(fmtLocal(item.created_at))} · ${esc(item.created_by)}${s.last && changes.length > 1 ? ` · 最近修改 ${esc(fmtShort(s.last.recorded_at))} · ${esc(s.last.user_name)}` : ''}</div>
       </div>
-      <div class="actions w-only" id="item-actions">
+      <div class="actions" id="item-actions">${canEdit ? `
         <a class="button" href="#/work-orders/new/${encodeURIComponent(itemView.code)}">新建工单</a>
-        <button class="primary" id="maintain" type="button">维护</button>
+        <button class="primary" id="maintain" type="button">维护</button>` : canWrite() ? '<span class="muted">你负责它的工单，所以能查看</span>' : ''}
       </div>
     </div>
     <div class="item-tags" id="item-tags">${s.cur.tags ? fmtValue(s.cur.tags.a, s.cur.tags.v) : '<span class="faint">没有标签</span>'}</div>
@@ -957,7 +1022,7 @@ function showItem(draft = null) {
       <div class="wo-list">${open.map((o) => `
         <div class="wo-item" data-wo="${esc(o.wo_id)}" title="点击查看工单">
           ${sevBadge(o.severity)}<b>${esc(o.title)}</b><span class="muted">截止 ${deadlineHtml(o)}</span>
-          <span class="muted assignee">责任人 ${esc(o.assignee_name)}</span>
+          <span class="muted assignee">所有者 ${esc(o.assignee_name)}</span>
           <span class="wo-summary">${esc(o.summary ?? '')}</span>
         </div>`).join('')}</div>
     </section>` : ''}
@@ -966,7 +1031,7 @@ function showItem(draft = null) {
       <div class="chg-list">${events.map((x) => x.html).join('')}</div>
     </details>`;
   $('#history').addEventListener('toggle', (ev) => { itemView.historyOpen = ev.target.open; });
-  $('#maintain').onclick = () => { itemView.editing = true; showMaintainForm(s); };
+  if (canEdit) $('#maintain').onclick = () => { itemView.editing = true; showMaintainForm(s); };
   bindWorkOrderClicks($('#app'));
   if (itemView.editing) showMaintainForm(s, draft); else showStateCard(s);
 }
@@ -999,7 +1064,8 @@ function showStateCard(s) {
 }
 
 function showMaintainForm(s, draft = null) {
-  const attrs = formAttrs(s.cur);
+  // 所有者、负责人只有所有者和系统管理员能改（契约 U6）
+  const attrs = formAttrs(s.cur).filter((a) => itemView.data.can_manage || (a.key !== 'owner' && a.key !== 'members'));
   const requestId = uuid();
   const panel = $('#state-panel');
   panel.className = 'panel state';
@@ -1050,10 +1116,7 @@ function showMaintainForm(s, draft = null) {
       });
       toast(`已保存：改了 ${Object.keys(changes).length} 项`);
       itemView.editing = false;
-      itemView.data = await api('GET', '/item' + qs({ code: itemView.code }));
-      setTags(itemView.data.tags);
-      addFiles(itemView.data.attachments);
-      showItem();
+      await renderItem(itemView.code); // 转交后可能已经看不到，会显示提示
     } catch (err) {
       showErrors(form, err);
       btn.disabled = false;
@@ -1065,7 +1128,7 @@ function showMaintainForm(s, draft = null) {
 
 async function renderEvents() {
   $('#app').innerHTML = `
-    <div class="page-head"><h1>事件</h1><span class="sub">所有商品的建档、维护和工单事件，新的在前。点击工单事件查看工单</span></div>
+    <div class="page-head"><h1>事件</h1><span class="sub">${seesAll() ? '所有' : '跟你有关的'}商品的建档、维护和工单事件，新的在前。点击工单事件查看工单</span></div>
     <div class="panel"><div class="chg-list" id="stream"></div>
       <div class="more"><button id="more" type="button" hidden>加载更多</button></div></div>`;
   bindWorkOrderClicks($('#stream'));
@@ -1073,6 +1136,7 @@ async function renderEvents() {
   const load = async () => {
     const page = await api('GET', '/events' + qs({ before, limit: 50 }));
     addFiles(page.attachments);
+    addPeople(page.people);
     $('#stream').insertAdjacentHTML('beforeend', page.events
       .map((e) => (e.type === 'change' ? changeRow(e.change, e.change.prev, true) : woEventRow(e.work_order, true))).join('')
       || (before ? '' : '<div class="empty">还没有事件</div>'));
@@ -1100,12 +1164,12 @@ async function renderWorkOrders() {
       <input id="w-q" type="search" placeholder="标题、简介、SN 或编号" value="${esc(f.q)}" style="width:220px" autocapitalize="off" autocorrect="off">
       <select id="w-status">${opt({ open: '处理中', closed: '已关闭', all: '全部状态' }, f.status)}</select>
       <select id="w-sev"><option value="">全部严重程度</option>${opt(SEVERITY, f.severity)}</select>
-      <select id="w-assignee"><option value="">全部责任人</option>${canWrite() ? `<option value="me"${f.assignee === 'me' ? ' selected' : ''}>我负责的</option>` : ''}
+      <select id="w-assignee"><option value="">全部人员</option>${canWrite() ? `<option value="me"${f.assignee === 'me' ? ' selected' : ''}>我的</option>` : ''}
         ${state.assignees.map((u) => `<option value="${u.id}"${String(u.id) === f.assignee ? ' selected' : ''}>${esc(u.display_name)}</option>`).join('')}</select>
     </div>
     <div class="panel table-wrap">
       <table class="items wo-table">
-        <thead><tr><th>编号</th><th>标题</th><th>严重程度</th><th>截止</th><th>商品</th><th>责任人</th><th>状态</th><th>最新简介</th><th>最近更新</th></tr></thead>
+        <thead><tr><th>编号</th><th>标题</th><th>严重程度</th><th>截止</th><th>商品</th><th>所有者</th><th>状态</th><th>最新简介</th><th>最近更新</th></tr></thead>
         <tbody id="w-body"><tr><td colspan="9" class="loading">加载中…</td></tr></tbody>
       </table>
     </div>`;
@@ -1121,7 +1185,7 @@ async function renderWorkOrders() {
           <td class="c-sev">${sevBadge(o.severity)}</td>
           <td class="c-deadline">${o.deadline ? `<span class="m-only muted">截止 </span>` : ''}${deadlineHtml(o)}</td>
           <td class="c-item">${o.item_code ? `<a class="sn" href="${itemHref(o.item_code)}">${esc(o.item_code)}</a> <span class="muted">${esc(o.item_name ?? '')}</span>` : '<span class="faint">—</span>'}</td>
-          <td class="c-assignee assignee">${esc(o.assignee_name)}</td>
+          <td class="c-assignee assignee"${o.members.length ? ` title="负责人 ${esc(o.members.map((p) => p.name).join('、'))}"` : ''}>${esc(o.assignee_name)}${o.members.length ? ` <span class="faint">+${o.members.length}</span>` : ''}</td>
           <td class="c-status">${o.status === 'open' ? '<span class="badge">处理中</span>' : '<span class="badge gray">已关闭</span>'}</td>
           <td class="summary-cell">${esc(o.summary ?? '')}</td>
           <td class="muted last">${esc(fmtShort(o.last_at))} · ${esc(o.last_user)}</td>
@@ -1167,13 +1231,19 @@ async function renderNewWorkOrder(code) {
           <div class="err" data-err="deadline"></div>
         </div>
         <div class="field">
-          <label>责任人<span class="req">*</span></label>
+          <label>所有者<span class="req">*</span></label>
           <select name="assignee_id" style="max-width:280px">${assigneeOptions(state.me.id)}</select>
           <div class="err" data-err="assignee_id"></div>
         </div>
         <div class="field">
+          <label>负责人</label>
+          <div class="people-editor" data-members></div>
+          <div class="err" data-err="members"></div>
+        </div>
+        <div class="field">
           <label>商品 SN</label>
-          <input name="item_code" class="mono upper" value="${esc(code)}" placeholder="选填，创建后不能修改" list="item-suggest" autocomplete="off" spellcheck="false" style="max-width:280px">
+          <input name="item_code" class="mono upper" value="${esc(code)}" placeholder="选填，创建后不能修改" list="wo-item-suggest" autocomplete="off" spellcheck="false" style="max-width:280px">
+          <datalist id="wo-item-suggest"></datalist>
           <div class="err" data-err="item_code"></div>
         </div>
         <div class="field">
@@ -1202,6 +1272,14 @@ async function renderNewWorkOrder(code) {
     </form>`;
   const form = $('#wo-form');
   mountFileEditor($('#wo-files'), []);
+  mountPeopleEditor($('[data-members]', form), [], form.elements.assignee_id);
+  // 只提示自己能改的商品（契约 G11）
+  form.elements.item_code.addEventListener('input', debounce(async (ev) => {
+    const q = ev.target.value.trim();
+    if (!q) return;
+    const items = await api('GET', '/suggest/items' + qs({ q, editable: true })).catch(() => []);
+    $('#wo-item-suggest').innerHTML = items.map((i) => `<option value="${esc(i)}">`).join('');
+  }, 200));
   form.elements.title.focus();
   form.elements.item_code.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') { ev.preventDefault(); form.elements.summary.focus(); } });
   form.elements.done.onchange = () => {
@@ -1219,6 +1297,7 @@ async function renderNewWorkOrder(code) {
         request_id: requestId, title: form.elements.title.value, severity: form.elements.severity.value,
         deadline: form.elements.deadline.value, item_code: form.elements.item_code.value, summary: form.elements.summary.value,
         attachments: $('#wo-files')._files, assignee_id: Number(form.elements.assignee_id.value) || null,
+        members: $('[data-members]', form)._people,
         done: form.elements.done.checked, conclusion: form.elements.done.checked ? form.elements.conclusion.value : null,
       });
       toast(`已${form.elements.done.checked ? '创建并关闭' : '创建'}工单 ${res.wo_id.slice(0, 8).toUpperCase()}`);
@@ -1239,14 +1318,15 @@ async function openWorkOrder(id) {
   try {
     [data] = await Promise.all([api('GET', '/work-order' + qs({ id })), canWrite() ? loadAssignees() : null]);
   } catch (err) {
-    toast(err.message, true);
-    return;
+    if (!dlg.open || err.status !== 404) toast(err.message, true);
+    return false;
   }
   const o = data.work_order;
   addFiles(data.attachments);
+  addPeople(Object.fromEntries(o.members.map((p) => [p.id, p.name])));
   const evLine = (e) => {
     const what = [];
-    if (e.action === 'create') { if (e.assignee_name) what.push(`责任人 ${esc(e.assignee_name)}`); }
+    if (e.action === 'create') what.push(...createPeople(e));
     else if (woChanges(e).length) what.push(woChanges(e).join(''));
     return `<div class="wo-ev">
       <span class="chg-time">${esc(fmtShort(e.recorded_at))}</span>
@@ -1266,13 +1346,15 @@ async function openWorkOrder(id) {
       <div class="kv-grid">
         <div class="kv"><span class="k">严重程度</span><span class="v">${sevBadge(o.severity)}</span></div>
         <div class="kv"><span class="k">截止日期</span><span class="v">${deadlineHtml(o)}</span></div>
-        <div class="kv"><span class="k">责任人</span><span class="v">${esc(o.assignee_name)}</span></div>
+        <div class="kv"><span class="k">所有者</span><span class="v">${esc(o.assignee_name)}</span></div>
+        <div class="kv"><span class="k">负责人</span><span class="v">${o.members.length ? namesHtml(o.members) : '<span class="faint">—</span>'}</span></div>
         <div class="kv"><span class="k">商品</span><span class="v">${o.item_code ? `<a href="${itemHref(o.item_code)}" data-close>${esc(o.item_code)}</a> <span class="muted">${esc(o.item_name ?? '')}</span>` : '<span class="faint">—</span>'}</span></div>
         <div class="kv"><span class="k">创建</span><span class="v">${esc(fmtLocal(o.created_at))} · ${esc(o.created_by)}</span></div>
       </div>
       <h3 class="wo-ev-title">工单事件 <span class="muted">${data.events.length} 条</span></h3>
       <div class="wo-evs">${data.events.map(evLine).join('')}</div>
-      ${o.status === 'open' && canWrite() ? `
+      ${o.status === 'open' && !o.can_edit && canWrite() ? '<div class="readonly-note">你负责它绑定的商品，所以能查看这个工单；更新和关闭由工单的所有者、负责人处理。</div>' : ''}
+      ${o.status === 'open' && o.can_edit ? `
       <div class="form-actions wo-act-bar">
         <button type="button" class="primary" data-act="update">更新</button>
         <button type="button" class="danger-outline" data-act="close">关闭工单</button>
@@ -1285,7 +1367,8 @@ async function openWorkOrder(id) {
           <div class="field"><label>标题</label><input name="title" maxlength="100" value="${esc(o.title)}"><div class="err" data-err="title"></div></div>
           <div class="field"><label>严重程度</label><select name="severity">${Object.entries(SEVERITY).map(([k, v]) => `<option value="${k}"${k === o.severity ? ' selected' : ''}>${v}</option>`).join('')}</select></div>
           <div class="field"><label>截止日期</label><input name="deadline" type="date" value="${esc(o.deadline ?? '')}"><div class="err" data-err="deadline"></div></div>
-          <div class="field"><label>责任人</label><select name="assignee_id">${assigneeOptions(o.assignee_id, { id: o.assignee_id, display_name: o.assignee_name })}</select><div class="err" data-err="assignee_id"></div></div>
+          ${o.can_manage ? `<div class="field"><label>所有者</label><select name="assignee_id">${assigneeOptions(o.assignee_id, { id: o.assignee_id, display_name: o.assignee_name })}</select><div class="err" data-err="assignee_id"></div></div>
+          <div class="field wide"><label>负责人</label><div class="people-editor" data-members></div><div class="err" data-err="members"></div></div>` : ''}
         </div>
         <div class="field">
           <label data-summary-label>最新状态<span class="req">*</span></label>
@@ -1310,8 +1393,16 @@ async function openWorkOrder(id) {
     mountFileEditor($('[data-wo-files]', form), []);
     const bar = $('.wo-act-bar', dlg);
     // 默认只看；点"更新"或"关闭工单"才展开对应的表单（取消则收起，已填的内容清掉）
+    const memberIds = o.members.map((p) => p.id);
     const openForm = (action) => {
       form.reset();
+      if (o.can_manage) {
+        $$('.help', form).forEach((h) => h.remove());
+        const sel = form.elements.assignee_id;
+        sel.replaceWith(sel.cloneNode(true)); // 去掉上次打开时绑定的事件
+        form.elements.assignee_id.value = o.assignee_id;
+        mountPeopleEditor($('[data-members]', form), memberIds, form.elements.assignee_id);
+      }
       form.elements.action.value = action;
       mountFileEditor($('[data-wo-files]', form), []);
       showErrors(form, null);
@@ -1344,7 +1435,13 @@ async function openWorkOrder(id) {
         if (form.elements.title.value.trim() !== o.title) body.title = form.elements.title.value;
         if (form.elements.severity.value !== o.severity) body.severity = form.elements.severity.value;
         if (form.elements.deadline.value !== (o.deadline ?? '')) body.deadline = form.elements.deadline.value;
-        if (Number(form.elements.assignee_id.value) !== o.assignee_id) body.assignee_id = Number(form.elements.assignee_id.value);
+        if (o.can_manage) {
+          if (Number(form.elements.assignee_id.value) !== o.assignee_id) body.assignee_id = Number(form.elements.assignee_id.value);
+          const now = $('[data-members]', form)._people;
+          const add = now.filter((x) => !memberIds.includes(x));
+          const remove = memberIds.filter((x) => !now.includes(x));
+          if (add.length || remove.length) body.members = { add, remove };
+        }
         if (o.deadline && !form.elements.deadline.value) {
           showErrors(form, { errors: [{ field: 'deadline', message: '截止日期设置后不能清空' }] });
           return;
@@ -1355,7 +1452,7 @@ async function openWorkOrder(id) {
       try {
         await api('POST', '/work-order/events' + qs({ id: o.wo_id }), body);
         toast(closing ? `已关闭工单 ${o.wo_no}` : `已更新工单 ${o.wo_no}`);
-        await openWorkOrder(o.wo_id);
+        if (!await openWorkOrder(o.wo_id)) dlg.close(); // 转交后可能已经看不到
         route(); // 刷新背后的页面
       } catch (err) {
         showErrors(form, err);
@@ -1364,6 +1461,7 @@ async function openWorkOrder(id) {
     });
   }
   if (!dlg.open) dlg.showModal();
+  return true;
 }
 
 // ═════════════════════════ 更多（手机） ═════════════════════════
@@ -1397,7 +1495,7 @@ async function renderUsers() {
     <div class="page-head">
       <a class="m-only" href="#/more">← 更多</a>
       <h1>用户</h1>
-      <span class="sub">${users.length} 个。系统管理员管理用户和商品属性；用户可以录入和处理；审阅者只能查看。用户不能删除，不再使用请停用</span>
+      <span class="sub">${users.length} 个。系统管理员管理用户和商品属性；用户只能看到跟自己有关的商品和工单；审阅者能看全部，不能修改。用户不能删除，不再使用请停用</span>
       <span class="spacer"></span>
       <button class="primary" id="new-user" type="button">＋ 新建用户</button>
     </div>
@@ -1439,7 +1537,7 @@ function openUserDialog(u) {
         <div class="field"><label>角色<span class="req">*</span></label>
           <div class="sev-pick">${Object.entries(ROLES).map(([k, v]) => `
             <label class="check"><input type="radio" name="role" value="${k}"${(u?.role ?? 'user') === k ? ' checked' : ''}${self ? ' disabled' : ''}>${v}</label>`).join('')}</div>
-          <div class="help">系统管理员：管理用户和商品属性，也能录入和处理。用户：录入商品、处理工单。审阅者：只能查看，不能做工单责任人。${self ? '不能修改自己的角色。' : ''}</div>
+          <div class="help">系统管理员：看和改全部，管理用户和商品属性。用户：录入商品、处理工单，只能看到自己是所有者或负责人的。审阅者：能看全部，不能修改，不能做所有者、负责人。${self ? '不能修改自己的角色。' : ''}</div>
           <div class="err" data-err="role"></div></div>
         <div class="field"><label>${u ? '重置密码' : '初始密码<span class="req">*</span>'}</label>
           <input name="password" type="text" autocomplete="new-password" spellcheck="false" placeholder="${u ? '不填则不变；' : ''}至少 8 位，告诉对方后请其登录后自行修改">
@@ -1715,7 +1813,7 @@ class AttrEditor {
           <input data-f="label" placeholder="显示名，如 库位" value="${esc(r.label)}" maxlength="32">
           <input data-f="key" placeholder="key，如 bin" value="${esc(r.key)}" spellcheck="false"${r.existing ? ' readonly title="key 创建后不可修改"' : ''}>
           <select data-f="type"${r.existing ? ' disabled title="类型创建后不可修改"' : ''}>
-            ${Object.entries(ATTR_TYPES).filter(([k]) => !(k === 'tags' || k === 'files') || r.type === k)
+            ${Object.entries(ATTR_TYPES).filter(([k]) => !BUILTIN_TYPES.includes(k) || r.type === k)
               .map(([k, v]) => `<option value="${k}"${k === r.type ? ' selected' : ''}>${v}</option>`).join('')}
           </select>
           ${r.is_system ? '<span class="badge gray" title="基本属性不能停用">基本</span>'
@@ -1765,6 +1863,8 @@ class AttrEditor {
       case 'integer': return num('min', '最小', '不限', 1) + num('max', '最大', '不限', 1) + unit;
       case 'number': return num('min', '最小', '不限') + num('max', '最大', '不限') + num('decimals', '小数位', '默认 2', 1) + unit;
       case 'tags': return '<span class="muted">标签在「<a href="#/tags">标签</a>」页管理：名称、组别、颜色、描述</span>';
+      case 'user': return '<span class="muted">一个用户。能看能改，可以转交、增减负责人</span>';
+      case 'users': return '<span class="muted">多个用户。能看能改，不能改名单</span>';
       case 'files': return '<span class="muted">图片（JPEG、PNG、GIF、WebP）和 PDF，单个不超过 10 MB</span>';
       case 'select': return `<textarea data-f="optionsText" rows="3" placeholder="每行一个选项：值=显示名，如&#10;WH1=一号仓&#10;WH2=二号仓">${esc(r.optionsText)}</textarea>`;
       default: return '';
