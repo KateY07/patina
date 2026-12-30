@@ -1,0 +1,11 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "tldb",
+      "runtimeExecutable": "dotnet",
+      "runtimeArgs": ["run", "--project", "server"],
+      "port": 5080
+    }
+  ]
+}

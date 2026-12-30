@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Patina</title>
+  <meta name="theme-color" content="#ffffff">
+  <!-- iOS「添加到主屏幕」：全屏打开，图标和名称 -->
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <meta name="apple-mobile-web-app-title" content="Patina">
+  <link rel="apple-touch-icon" href="icon-180.png">
+  <link rel="icon" href="icon.svg" type="image/svg+xml">
+  <link rel="icon" href="favicon.png" type="image/png">
+  <link rel="manifest" href="manifest.json">
+  <link rel="stylesheet" href="app.css">
+</head>
+<body>
+  <header id="topbar" hidden>
+    <a class="brand" href="#/"><img src="icon.svg" alt="">Patina</a>
+    <!-- 电脑上是顶栏导航；手机上是底部标签栏，标签和商品属性收进"更多" -->
+    <nav id="nav">
+      <a href="#/" data-nav="items"><svg viewBox="0 0 24 24"><path d="M21 8 12 3 3 8v8l9 5 9-5z"/><path d="m3 8 9 5 9-5M12 13v8"/></svg><span>商品</span></a>
+      <a href="#/work-orders" data-nav="work-orders"><svg viewBox="0 0 24 24"><rect x="5" y="4" width="14" height="17" rx="2"/><path d="M9 3h6v3H9zM9 11h6M9 15h4"/></svg><span>工单</span></a>
+      <a href="#/events" data-nav="events"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg><span>事件</span></a>
+      <a href="#/tags" data-nav="tags" class="d-only"><span>标签</span></a>
+      <a href="#/attributes" data-nav="attributes" class="d-only"><span>商品属性</span></a>
+      <a href="#/users" data-nav="users" class="d-only a-only"><span>用户</span></a>
+      <a href="#/more" data-nav="more" class="m-only"><svg viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.2"/><circle cx="12" cy="12" r="1.2"/><circle cx="19" cy="12" r="1.2"/></svg><span>更多</span></a>
+    </nav>
+    <form id="item-search" autocomplete="off">
+      <input id="item-search-input" type="search" enterkeyhint="search" list="item-suggest" placeholder="扫码，或输入 SN / 名称 / 标签" spellcheck="false" autocapitalize="off" autocorrect="off">
+      <datalist id="item-suggest"></datalist>
+    </form>
+    <div class="me d-only">
+      <button id="me-name" class="link me-link" type="button" title="修改密码"></button><span id="me-role"></span>
+      <button id="logout" class="link" type="button">退出</button>
+    </div>
+  </header>
+  <main id="app"></main>
+  <dialog id="wo-dialog"></dialog>
+  <dialog id="tag-dialog"></dialog>
+  <dialog id="dlg"></dialog>
+  <div id="toast" hidden></div>
+  <script src="app.js"></script>
+</body>
+</html>

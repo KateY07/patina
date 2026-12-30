@@ -1,0 +1,282 @@
+using System.Security.Claims;
+using System.Text.Json;
+using Microsoft.AspNetCore.Authentication;
+using Microsoft.AspNetCore.Authentication.Cookies;
+using Microsoft.AspNetCore.DataProtection;
+using Tldb;
+
+var builder = WebApplication.CreateBuilder(new WebApplicationOptions
+{
+    Args = args,
+    ContentRootPath = AppContext.BaseDirectory,
+});
+builder.Configuration.AddJsonFile("appsettings.Local.json", optional: true, reloadOnChange: false);
+
+var connectionString = builder.Configuration.GetConnectionString("Tldb")
+    ?? throw new InvalidOperationException("缺少连接字符串 ConnectionStrings:Tldb");
+builder.Services.AddSingleton(new Db(connectionString));
+builder.Services.AddSingleton<AttributeStore>();
+builder.Services.AddSingleton<ItemStore>();
+builder.Services.AddSingleton<WorkOrderStore>();
+builder.Services.AddSingleton<TagStore>();
+builder.Services.AddSingleton<AttachmentStore>();
+builder.Services.AddSingleton<UserStore>();
+
+builder.Services.Configure<Microsoft.AspNetCore.Routing.RouteHandlerOptions>(o => o.ThrowOnBadRequest = true);
+builder.Services.ConfigureHttpJsonOptions(o => o.SerializerOptions.PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower);
+
+builder.Services.AddDataProtection()
+    .PersistKeysToFileSystem(new DirectoryInfo(Path.Combine(builder.Environment.ContentRootPath, ".keys")));
+builder.Services.AddAuthentication(CookieAuthenticationDefaults.AuthenticationScheme)
+    .AddCookie(o =>
+    {
+        o.Cookie.Name = "tldb.auth";
+        o.Cookie.HttpOnly = true;
+        o.Cookie.SameSite = SameSiteMode.Strict;
+        // 记住 30 天（手机主屏应用每次打开不用重新登录），期间使用会自动延期
+        o.ExpireTimeSpan = TimeSpan.FromDays(30);
+        o.SlidingExpiration = true;
+        o.Events.OnRedirectToLogin = ctx => { ctx.Response.StatusCode = 401; return Task.CompletedTask; };
+        o.Events.OnRedirectToAccessDenied = ctx => { ctx.Response.StatusCode = 403; return Task.CompletedTask; };
+        // 每次请求都按 id 重新读取用户：停用、改角色、改密码立即生效（不用等登录过期）
+        o.Events.OnValidatePrincipal = async ctx =>
+        {
+            var id = int.TryParse(ctx.Principal?.FindFirstValue(ClaimTypes.NameIdentifier), out var v) ? v : 0;
+            var u = await ctx.HttpContext.RequestServices.GetRequiredService<UserStore>().FindAsync(id);
+            if (u is null || !u.IsActive || Passwords.Stamp(u.PasswordHash) != ctx.Principal!.FindFirstValue("stamp"))
+            {
+                ctx.RejectPrincipal();
+                await ctx.HttpContext.SignOutAsync();
+                return;
+            }
+            if (u.Role != ctx.Principal!.FindFirstValue(ClaimTypes.Role) || u.DisplayName != ctx.Principal!.FindFirstValue(ClaimTypes.Name))
+            {
+                ctx.ReplacePrincipal(Me.Principal(u));
+                ctx.ShouldRenew = true;
+            }
+        };
+    });
+// 写数据：系统管理员和用户；审阅者只读。管理：只有系统管理员（契约 D25）
+builder.Services.AddAuthorizationBuilder()
+    .AddPolicy("write", p => p.RequireRole(Roles.Admin, Roles.User))
+    .AddPolicy("admin", p => p.RequireRole(Roles.Admin));
+
+var app = builder.Build();
+
+// 部署在反向代理（Caddy）后面时：按代理转发的 X-Forwarded-Proto 识别 HTTPS，登录 cookie 随之带上 Secure。
+// 只信任本机的代理（默认 KnownProxies 为回环地址）
+app.UseForwardedHeaders(new Microsoft.AspNetCore.Builder.ForwardedHeadersOptions
+{
+    ForwardedHeaders = Microsoft.AspNetCore.HttpOverrides.ForwardedHeaders.XForwardedFor
+        | Microsoft.AspNetCore.HttpOverrides.ForwardedHeaders.XForwardedProto,
+});
+
+// 部署在子路径下时（如 https://example.com/patina），在配置里设 "PathBase": "/patina"；本地不设
+if (builder.Configuration["PathBase"] is { Length: > 0 } pathBase) app.UsePathBase(pathBase);
+
+// 错误统一返回 { message, errors? }
+app.Use(async (ctx, next) =>
+{
+    try
+    {
+        await next();
+    }
+    catch (ValidationException ex)
+    {
+        ctx.Response.StatusCode = 400;
+        await ctx.Response.WriteAsJsonAsync(new
+        {
+            message = string.Join("；", ex.Errors.Select(e => e.Message)),
+            errors = ex.Errors.Select(e => new { field = e.Field, message = e.Message }),
+        });
+    }
+    catch (ApiException ex)
+    {
+        ctx.Response.StatusCode = ex.Status;
+        await ctx.Response.WriteAsJsonAsync(new { message = ex.Message });
+    }
+    catch (BadHttpRequestException ex)
+    {
+        ctx.Response.StatusCode = 400;
+        await ctx.Response.WriteAsJsonAsync(new { message = $"请求格式不正确：{ex.Message}" });
+    }
+    catch (InvalidOperationException ex) when (ex.InnerException is System.Text.DecoderFallbackException)
+    {
+        ctx.Response.StatusCode = 400;
+        await ctx.Response.WriteAsJsonAsync(new { message = "请求内容不是合法的 UTF-8" });
+    }
+    catch (Exception ex) when (!ctx.Response.HasStarted)
+    {
+        app.Logger.LogError(ex, "未处理的异常：{Path}", ctx.Request.Path);
+        ctx.Response.StatusCode = 500;
+        await ctx.Response.WriteAsJsonAsync(new { message = "服务器内部错误，详情见服务端日志" });
+    }
+});
+
+app.UseDefaultFiles();
+// 前端文件每次都向服务端确认是否有更新（靠 ETag，未变化时返回 304）
+app.UseStaticFiles(new StaticFileOptions
+{
+    OnPrepareResponse = ctx => ctx.Context.Response.Headers.CacheControl = "no-cache",
+});
+app.UseAuthentication();
+app.UseAuthorization();
+
+// ───────────────────────── 登录 ─────────────────────────
+
+app.MapPost("/api/login", async (LoginInput input, UserStore users, HttpContext http) =>
+{
+    var u = await users.FindByUsernameAsync(input.Username?.Trim().ToLowerInvariant() ?? "");
+    if (u is null || !u.IsActive || !Passwords.Verify(input.Password ?? "", u.PasswordHash))
+        throw new ApiException(401, "用户名或密码不正确");
+    await http.SignInAsync(Me.Principal(u), new AuthenticationProperties { IsPersistent = true });
+    return Me.From(u);
+});
+
+app.MapPost("/api/logout", async (HttpContext http) =>
+{
+    await http.SignOutAsync();
+    return Results.NoContent();
+});
+
+var api = app.MapGroup("/api").RequireAuthorization();
+
+api.MapGet("/me", (ClaimsPrincipal user) => Me.From(user));
+
+// 修改自己的密码；成功后刷新本机的登录（其他设备上的登录随之失效）
+api.MapPost("/me/password", async (ChangePasswordInput input, UserStore users, ClaimsPrincipal user, HttpContext http) =>
+{
+    var me = Me.From(user);
+    await users.ChangePasswordAsync(me.Id, input);
+    var u = (await users.FindAsync(me.Id))!;
+    await http.SignInAsync(Me.Principal(u), new AuthenticationProperties { IsPersistent = true });
+    return Results.NoContent();
+});
+
+// ───────────────────────── 用户管理（只有系统管理员） ─────────────────────────
+
+api.MapGet("/users", (UserStore users) => users.ListAsync()).RequireAuthorization("admin");
+
+api.MapPost("/users", (CreateUserInput input, UserStore users, ClaimsPrincipal user) =>
+    users.CreateAsync(input, Me.From(user).Id)).RequireAuthorization("admin");
+
+api.MapPut("/users/{id:int}", (int id, UpdateUserInput input, UserStore users, ClaimsPrincipal user) =>
+    users.UpdateAsync(id, input, Me.From(user).Id)).RequireAuthorization("admin");
+
+// 可指派为工单责任人的用户（所有人可读）
+api.MapGet("/assignees", (UserStore users) => users.AssigneesAsync());
+
+// ───────────────────────── 属性字典 ─────────────────────────
+
+api.MapGet("/attributes", (AttributeStore attributes) => attributes.ListAsync());
+
+api.MapPut("/attributes", (List<AttributeInput> input, AttributeStore attributes, ClaimsPrincipal user) =>
+    attributes.SaveAllAsync(input, Me.From(user).Id)).RequireAuthorization("admin");
+
+// 维护表单里的"＋ 新属性"：只需名称和类型
+api.MapPost("/attributes", (NewAttributeInput input, AttributeStore attributes, ClaimsPrincipal user) =>
+    attributes.CreateAsync(input, Me.From(user).Id)).RequireAuthorization("admin");
+
+// ───────────────────────── 标签字典 ─────────────────────────
+
+api.MapGet("/tags", (TagStore tags) => tags.ListAsync());
+
+api.MapPost("/tags", (TagInput input, TagStore tags, ClaimsPrincipal user) => tags.CreateAsync(input, Me.From(user).Id))
+    .RequireAuthorization("write");
+
+api.MapPut("/tags/{id:int}", (int id, TagInput input, TagStore tags, ClaimsPrincipal user) =>
+    tags.UpdateAsync(id, input, Me.From(user).Id)).RequireAuthorization("write");
+
+// ───────────────────────── 附件 ─────────────────────────
+
+// multipart/form-data，字段名 file。相同内容返回已有的附件（duplicate = true）
+api.MapPost("/attachments", async (HttpRequest request, AttachmentStore attachments, ClaimsPrincipal user) =>
+{
+    if (!request.HasFormContentType) throw new ValidationException("file", "请用 multipart/form-data 上传");
+    var form = await request.ReadFormAsync();
+    return await attachments.UploadAsync(form.Files.GetFile("file"), Me.From(user).Id);
+}).RequireAuthorization("write");
+
+// 附件内容不会变化，可长期缓存；类型已由服务端判定，禁止浏览器另行猜测
+api.MapGet("/attachments/{id:long}", async (long id, AttachmentStore attachments, HttpContext http) =>
+{
+    var (meta, content) = await attachments.GetAsync(id);
+    http.Response.Headers.XContentTypeOptions = "nosniff";
+    http.Response.Headers.CacheControl = "private, max-age=31536000, immutable";
+    http.Response.Headers.ContentDisposition =
+        new Microsoft.Net.Http.Headers.ContentDispositionHeaderValue("inline") { FileNameStar = meta.FileName }.ToString();
+    return Results.Bytes(content, meta.ContentType);
+});
+
+// ───────────────────────── 商品、修改记录与事件 ─────────────────────────
+
+api.MapPost("/items", (CreateItemInput input, ItemStore items, ClaimsPrincipal user) =>
+    items.CreateAsync(input, Me.From(user).Id)).RequireAuthorization("write");
+
+api.MapGet("/items", (ItemStore items, string? q, string? tag) => items.ListAsync(q, tag));
+
+// 商品码可能含 "/"，因此用查询参数传递。未建档返回 404
+// 返回商品、它的修改记录，以及它所绑的工单和工单事件（界面合并为"事件"）；
+// 另附标签字典（当前标签按最新定义显示）和涉及的附件的元数据
+api.MapGet("/item", async (string code, ItemStore items, WorkOrderStore workOrders, TagStore tags, Db db) =>
+{
+    var errors = new List<FieldError>();
+    var itemCode = ItemStore.NormalizeItemCode(code, errors);
+    if (errors.Count > 0) throw new ValidationException(errors);
+    var item = await items.GetAsync(itemCode) ?? throw new ApiException(404, $"商品 {itemCode} 未建档");
+    var (orders, orderEvents) = await workOrders.ForItemAsync(itemCode);
+    var changes = await items.HistoryAsync(itemCode);
+    await using var conn = await db.OpenAsync();
+    var attachments = await AttachmentStore.MetaAsync(conn,
+        ItemStore.AttachmentIds(changes).Concat(WorkOrderStore.AttachmentIds(orderEvents)));
+    return new { item, changes, work_orders = orders, work_order_events = orderEvents, tags = await tags.ListAsync(), attachments };
+});
+
+// 维护：只传改动的属性
+api.MapPost("/item/changes", (string code, MaintainInput input, ItemStore items, ClaimsPrincipal user) =>
+    items.MaintainAsync(code, input, Me.From(user).Id)).RequireAuthorization("write");
+
+// 全部事件：修改记录与工单事件按时间合并，游标分页
+api.MapGet("/events", (WorkOrderStore workOrders, string? before, int? limit) => workOrders.EventsAsync(before, limit ?? 50));
+
+api.MapGet("/suggest/items", (ItemStore items, string? q) => items.SuggestAsync(q));
+
+// ───────────────────────── 工单 ─────────────────────────
+
+api.MapPost("/work-orders", (CreateWorkOrderInput input, WorkOrderStore workOrders, ClaimsPrincipal user) =>
+    workOrders.CreateAsync(input, Me.From(user).Id)).RequireAuthorization("write");
+
+// assignee：责任人的用户 id，或 me（自己）
+api.MapGet("/work-orders", (WorkOrderStore workOrders, ClaimsPrincipal user, string? q, string? status, string? severity, string? assignee) =>
+    workOrders.ListAsync(q, status, severity,
+        assignee == "me" ? Me.From(user).Id : int.TryParse(assignee, out var a) ? a : null));
+
+api.MapGet("/work-order", (string id, WorkOrderStore workOrders) => workOrders.GetAsync(id));
+
+// 更新或关闭工单
+api.MapPost("/work-order/events", (string id, WorkOrderEventInput input, WorkOrderStore workOrders, ClaimsPrincipal user) =>
+    workOrders.AddEventAsync(id, input, Me.From(user).Id)).RequireAuthorization("write");
+
+app.Run();
+
+record LoginInput(string? Username, string? Password);
+
+record Me(int Id, string Username, string DisplayName, string Role)
+{
+    public static Me From(ClaimsPrincipal user) => new(
+        int.Parse(user.FindFirstValue(ClaimTypes.NameIdentifier)!),
+        user.FindFirstValue("username")!,
+        user.FindFirstValue(ClaimTypes.Name)!,
+        user.FindFirstValue(ClaimTypes.Role)!);
+
+    public static Me From(AuthUser u) => new(u.Id, u.Username, u.DisplayName, u.Role);
+
+    public static ClaimsPrincipal Principal(AuthUser u) => new(new ClaimsIdentity(
+    [
+        new Claim(ClaimTypes.NameIdentifier, u.Id.ToString()),
+        new Claim(ClaimTypes.Name, u.DisplayName),
+        new Claim(ClaimTypes.Role, u.Role),
+        new Claim("username", u.Username),
+        new Claim("stamp", Passwords.Stamp(u.PasswordHash)),
+    ], CookieAuthenticationDefaults.AuthenticationScheme));
+}

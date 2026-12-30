@@ -1,0 +1,7 @@
+# 本地配置与密钥
+server/appsettings.Local.json
+server/.keys/
+
+# 构建输出
+server/bin/
+server/obj/
